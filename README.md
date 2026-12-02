@@ -45,6 +45,17 @@ English | [简体中文](README_zh-CN.md)
 
 ## Highlights
 
+**Python 3.13+, PyTorch 2.10+, CUDA 13, ONNX Runtime 1.32 and TensorRT 11:**
+use the `modernize-2026` branch of this fork, with MMEngine, MMCV, MMPretrain,
+MMDetection and MMPose from their `modernize-2026` branches. It supports
+ONNX Runtime (CPU and CUDA) and TensorRT for MMPretrain, MMDetection and
+MMPose, adds FP16 and INT8 deploy configs for ONNX Runtime, and has Docker
+images for the GPU and the CPU ([docker/GPU](docker/GPU/Dockerfile),
+[docker/CPU](docker/CPU/Dockerfile)). See
+[Python 3.13+ and PyTorch 2.10+](docs/en/get_started.md#python-313-and-pytorch-210-modernize-2026-branch)
+for Conda, uv, CPU-only and Docker instructions. The rest of this page
+describes the original stack.
+
 The MMDeploy 1.x has been released, which is adapted to upstream codebases from OpenMMLab 2.0. Please **align the version** when using it.
 The default branch has been switched to `main` from `master`. MMDeploy 0.x (`master`) will be deprecated and new features will only be added to MMDeploy 1.x (`main`) in future.
 
