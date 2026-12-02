@@ -147,12 +147,16 @@ class TRTBatchedNMSop(torch.autograd.Function):
         batch_size, num_boxes, num_classes = scores.shape
 
         out_boxes = min(num_boxes, after_topk)
+        # the plugin outputs int32 labels and index (TensorRT 10+ checks the
+        # type)
         ret = (torch.rand(batch_size, out_boxes, 5).to(scores.device),
-               torch.randint(0, num_classes,
-                             (batch_size, out_boxes)).to(scores.device))
+               torch.randint(
+                   0, num_classes, (batch_size, out_boxes),
+                   dtype=torch.int32).to(scores.device))
         if return_index:
             ret = ret + (torch.randint(
-                0, out_boxes, (batch_size, out_boxes)).to(scores.device), )
+                0, out_boxes, (batch_size, out_boxes), dtype=torch.int32).to(
+                    scores.device), )
         return ret
 
     @staticmethod

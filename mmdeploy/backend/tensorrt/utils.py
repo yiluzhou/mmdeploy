@@ -210,8 +210,13 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
     config = builder.create_builder_config()
 
     if hasattr(config, 'set_memory_pool_limit'):
-        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE,
-                                     max_workspace_size)
+        # 0 means "not set" in MMDeploy. TensorRT 10+ needs workspace for
+        # most tactics (a 0 limit fails the build); its default is the size
+        # of the device memory.
+        if max_workspace_size > 0 or version.parse(
+                trt.__version__) < version.parse('10'):
+            config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE,
+                                         max_workspace_size)
     else:
         config.max_workspace_size = max_workspace_size
 

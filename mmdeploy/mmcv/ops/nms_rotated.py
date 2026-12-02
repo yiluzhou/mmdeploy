@@ -120,10 +120,12 @@ class TRTBatchedRotatedNMSop(torch.autograd.Function):
         batch_size, num_boxes, num_classes = scores.shape
 
         out_boxes = min(num_boxes, after_topk)
+        # the plugin outputs int32 labels (TensorRT 10+ checks the type)
         return torch.rand(batch_size, out_boxes,
                           6).to(scores.device), torch.randint(
-                              0, num_classes,
-                              (batch_size, out_boxes)).to(scores.device)
+                              0,
+                              num_classes, (batch_size, out_boxes),
+                              dtype=torch.int32).to(scores.device)
 
     @staticmethod
     def symbolic(g,
