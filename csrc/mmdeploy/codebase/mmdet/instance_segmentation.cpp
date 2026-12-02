@@ -7,6 +7,10 @@
 #include "mmdeploy/operation/vision.h"
 #include "object_detection.h"
 #include "opencv2/imgproc/imgproc.hpp"
+#if CV_VERSION_MAJOR >= 5
+// invertAffineTransform moved to the geometry module in OpenCV 5
+#include "opencv2/geometry.hpp"
+#endif
 #include "opencv_utils.h"
 
 namespace mmdeploy::mmdet {

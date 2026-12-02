@@ -10,6 +10,10 @@
 
 #include "opencv2/highgui/highgui.hpp"
 #include "opencv2/imgproc/imgproc.hpp"
+#if CV_VERSION_MAJOR >= 5
+// contourArea moved to the geometry module in OpenCV 5
+#include "opencv2/geometry.hpp"
+#endif
 #include "palette.h"
 #include "skeleton.h"
 
