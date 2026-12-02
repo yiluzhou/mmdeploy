@@ -79,6 +79,14 @@ static inline Result<void> trt_try(bool code, const char* msg = nullptr, Status 
 
 #define TRT_TRY(...) OUTCOME_TRY(trt_try(__VA_ARGS__))
 
+// The binding-index API was replaced by the tensor-name API in TensorRT 8.5
+// and removed in TensorRT 10.
+#if NV_TENSORRT_MAJOR > 8 || (NV_TENSORRT_MAJOR == 8 && NV_TENSORRT_MINOR >= 5)
+#define MMDEPLOY_TRT_TENSOR_API 1
+#else
+#define MMDEPLOY_TRT_TENSOR_API 0
+#endif
+
 TRTNet::~TRTNet() {
   CudaDeviceGuard guard(device_);
   context_.reset();
@@ -97,6 +105,10 @@ static Result<DataType> MapDataType(nvinfer1::DataType dtype) {
       return DataType::kINT8;
     case nvinfer1::DataType::kINT32:
       return DataType::kINT32;
+#if NV_TENSORRT_MAJOR >= 10
+    case nvinfer1::DataType::kINT64:
+      return DataType::kINT64;
+#endif
     default:
       return Status(eNotSupported);
   }
@@ -131,6 +143,30 @@ Result<void> TRTNet::Init(const Value& args) {
   TRT_TRY(engine_->getNbOptimizationProfiles() == 1, "only 1 optimization profile supported",
           Status(eNotSupported));
 
+#if MMDEPLOY_TRT_TENSOR_API
+  auto n_tensors = engine_->getNbIOTensors();
+  for (int i = 0; i < n_tensors; ++i) {
+    auto tensor_name = engine_->getIOTensorName(i);
+    auto dims = engine_->getTensorShape(tensor_name);
+    if (engine_->isShapeInferenceIO(tensor_name)) {
+      MMDEPLOY_ERROR("shape binding is not supported.");
+      return Status(eNotSupported);
+    }
+    OUTCOME_TRY(auto dtype, MapDataType(engine_->getTensorDataType(tensor_name)));
+    TensorDesc desc{device_, dtype, to_shape(dims), tensor_name};
+    if (engine_->getTensorIOMode(tensor_name) == nvinfer1::TensorIOMode::kINPUT) {
+      MMDEPLOY_DEBUG("input tensor {} {} {}", i, tensor_name, to_string(dims));
+      input_ids_.push_back(i);
+      input_names_.emplace_back(tensor_name);
+      input_tensors_.emplace_back(desc, Buffer());
+    } else {
+      MMDEPLOY_DEBUG("output tensor {} {} {}", i, tensor_name, to_string(dims));
+      output_ids_.push_back(i);
+      output_names_.emplace_back(tensor_name);
+      output_tensors_.emplace_back(desc, Buffer());
+    }
+  }
+#else
   auto n_bindings = engine_->getNbBindings();
   for (int i = 0; i < n_bindings; ++i) {
     auto binding_name = engine_->getBindingName(i);
@@ -153,6 +189,7 @@ Result<void> TRTNet::Init(const Value& args) {
       output_tensors_.emplace_back(desc, Buffer());
     }
   }
+#endif
   context_ = engine_->createExecutionContext();
   TRT_TRY(!!context_, "failed to create TRT execution context");
 
@@ -173,9 +210,24 @@ Result<void> TRTNet::Reshape(Span<TensorShape> input_shapes) {
   for (int i = 0; i < input_tensors_.size(); ++i) {
     auto dims = to_dims(input_shapes[i]);
     MMDEPLOY_DEBUG("input shape: {}", to_string(dims));
+#if MMDEPLOY_TRT_TENSOR_API
+    TRT_TRY(context_->setInputShape(input_names_[i].c_str(), dims));
+#else
     TRT_TRY(context_->setBindingDimensions(input_ids_[i], dims));
+#endif
     input_tensors_[i].Reshape(input_shapes[i]);
   }
+#if MMDEPLOY_TRT_TENSOR_API
+  if (context_->inferShapes(0, nullptr) != 0) {
+    MMDEPLOY_ERROR("not all input dimensions specified");
+    return Status(eFail);
+  }
+  for (int i = 0; i < output_tensors_.size(); ++i) {
+    auto dims = context_->getTensorShape(output_names_[i].c_str());
+    MMDEPLOY_DEBUG("output shape: {}", to_string(dims));
+    output_tensors_[i].Reshape(to_shape(dims));
+  }
+#else
   if (!context_->allInputDimensionsSpecified()) {
     MMDEPLOY_ERROR("not all input dimensions specified");
     return Status(eFail);
@@ -185,6 +237,7 @@ Result<void> TRTNet::Reshape(Span<TensorShape> input_shapes) {
     MMDEPLOY_DEBUG("output shape: {}", to_string(dims));
     output_tensors_[i].Reshape(to_shape(dims));
   }
+#endif
   return success();
 }
 
@@ -195,6 +248,19 @@ Result<Span<Tensor>> TRTNet::GetOutputTensors() { return output_tensors_; }
 Result<void> TRTNet::Forward() {
   CudaDeviceGuard guard(device_);
   using namespace trt_detail;
+#if MMDEPLOY_TRT_TENSOR_API
+  for (int i = 0; i < input_tensors_.size(); ++i) {
+    TRT_TRY(context_->setTensorAddress(input_names_[i].c_str(), input_tensors_[i].data()));
+  }
+  for (int i = 0; i < output_tensors_.size(); ++i) {
+    TRT_TRY(context_->setTensorAddress(output_names_[i].c_str(), output_tensors_[i].data()));
+  }
+  auto event = GetNative<cudaEvent_t>(event_);
+  TRT_TRY(context_->setInputConsumedEvent(event));
+  auto status = context_->enqueueV3(GetNative<cudaStream_t>(stream_));
+  TRT_TRY(status, "TRT forward failed", Status(eFail));
+  OUTCOME_TRY(event_.Wait());
+#else
   std::vector<void*> bindings(engine_->getNbBindings());
 
   for (int i = 0; i < input_tensors_.size(); ++i) {
@@ -208,6 +274,7 @@ Result<void> TRTNet::Forward() {
   auto status = context_->enqueueV2(bindings.data(), GetNative<cudaStream_t>(stream_), &event);
   TRT_TRY(status, "TRT forward failed", Status(eFail));
   OUTCOME_TRY(event_.Wait());
+#endif
 
   return success();
 }
