@@ -67,6 +67,15 @@ def focus__forward__ncnn(self, x):
     return self.conv(x)
 
 
+def _trt_version_major() -> int:
+    """Major version of the installed TensorRT, 0 if it is missing."""
+    try:
+        import tensorrt
+    except ImportError:
+        return 0
+    return int(tensorrt.__version__.split('.')[0])
+
+
 @FUNCTION_REWRITER.register_rewriter(
     func_name='mmdet.models.backbones.swin.WindowMSA.forward',
     backend='tensorrt')
@@ -112,7 +121,11 @@ def windowmsa__forward__tensorrt(self, x, mask=None):
     # can be used in fp16, but softmax fp16 performance is not as good as
     # exp and log_softmax. Besides, only the UT of exp and log_softmax passed.
     fp16_mode = get_common_config(ctx.cfg).get('fp16_mode', False)
-    if fp16_mode:
+    if fp16_mode and _trt_version_major() >= 10:
+        # TensorRT 10+ fuses the attention, and its NVRTC build of
+        # exp(log_softmax) in FP16 fails ("NVRTC Compilation failure").
+        attn = self.softmax(attn)
+    elif fp16_mode:
         attn = torch.exp(torch.log_softmax(attn, dim=self.softmax.dim))
     else:
         means = torch.mean(attn, self.softmax.dim, keepdim=True)[0]
