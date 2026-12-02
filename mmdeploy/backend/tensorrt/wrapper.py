@@ -32,6 +32,12 @@ def torch_dtype_from_trt(dtype: trt.DataType) -> torch.dtype:
         return torch.float16
     elif dtype == trt.float32:
         return torch.float32
+    elif hasattr(trt, 'int64') and dtype == trt.int64:
+        return torch.int64
+    elif hasattr(trt, 'uint8') and dtype == trt.uint8:
+        return torch.uint8
+    elif hasattr(trt, 'bfloat16') and dtype == trt.bfloat16:
+        return torch.bfloat16
     else:
         raise TypeError(f'{dtype} is not supported by torch')
 
@@ -92,6 +98,9 @@ class TRTWrapper(BaseWrapper):
 
         self._register_state_dict_hook(TRTWrapper.__on_state_dict)
         self.context = self.engine.create_execution_context()
+        # Name-based tensor API (TensorRT 8.5+); the binding-index API it
+        # replaces was removed in TensorRT 10.
+        self._use_tensor_api = hasattr(self.engine, 'num_io_tensors')
 
         if hasattr(self.context, 'temporary_allocator'):
             self.context.temporary_allocator = self.allocator
@@ -100,8 +109,18 @@ class TRTWrapper(BaseWrapper):
 
     def __load_io_names(self):
         """Load input/output names from engine."""
-        names = [_ for _ in self.engine]
-        input_names = list(filter(self.engine.binding_is_input, names))
+        if self._use_tensor_api:
+            names = [
+                self.engine.get_tensor_name(i)
+                for i in range(self.engine.num_io_tensors)
+            ]
+            input_names = [
+                name for name in names
+                if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
+            ]
+        else:
+            names = [_ for _ in self.engine]
+            input_names = list(filter(self.engine.binding_is_input, names))
         self._input_names = input_names
 
         if self._output_names is None:
@@ -132,6 +151,8 @@ class TRTWrapper(BaseWrapper):
         """
         assert self._input_names is not None
         assert self._output_names is not None
+        if self._use_tensor_api:
+            return self.__forward_tensor_api(inputs)
         bindings = [None] * (len(self._input_names) + len(self._output_names))
 
         profile_id = 0
@@ -175,12 +196,65 @@ class TRTWrapper(BaseWrapper):
 
         return outputs
 
+    def __forward_tensor_api(
+            self, inputs: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Run forward inference with the name-based tensor API."""
+        profile_id = 0
+        # keep references to converted inputs until the launch
+        inputs = dict(inputs)
+        for input_name, input_tensor in inputs.items():
+            # check if input shape is valid
+            profile = self.engine.get_tensor_profile_shape(
+                input_name, profile_id)
+            assert input_tensor.dim() == len(
+                profile[0]), 'Input dim is different from engine profile.'
+            for s_min, s_input, s_max in zip(profile[0], input_tensor.shape,
+                                             profile[2]):
+                assert s_min <= s_input <= s_max, \
+                    'Input shape should be between ' \
+                    + f'{profile[0]} and {profile[2]}' \
+                    + f' but get {tuple(input_tensor.shape)}.'
+
+            # All input tensors must be gpu variables
+            assert 'cuda' in input_tensor.device.type
+            # Feed the type the engine expects (int64 inputs became int32
+            # before TensorRT 10 and may stay int64 since).
+            dtype = torch_dtype_from_trt(
+                self.engine.get_tensor_dtype(input_name))
+            input_tensor = input_tensor.to(dtype).contiguous()
+            inputs[input_name] = input_tensor
+            self.context.set_input_shape(input_name, tuple(input_tensor.shape))
+            self.context.set_tensor_address(input_name,
+                                            input_tensor.data_ptr())
+
+        # create output tensors
+        outputs = {}
+        for output_name in self._output_names:
+            dtype = torch_dtype_from_trt(
+                self.engine.get_tensor_dtype(output_name))
+            shape = tuple(self.context.get_tensor_shape(output_name))
+
+            device = torch_device_from_trt(
+                self.engine.get_tensor_location(output_name))
+            output = torch.empty(size=shape, dtype=dtype, device=device)
+            outputs[output_name] = output
+            self.context.set_tensor_address(output_name, output.data_ptr())
+
+        self.__trt_execute()
+
+        return outputs
+
     @TimeCounter.count_time(Backend.TENSORRT.value)
-    def __trt_execute(self, bindings: Sequence[int]):
+    def __trt_execute(self, bindings: Optional[Sequence[int]] = None):
         """Run inference with TensorRT.
 
         Args:
-            bindings (list[int]): A list of integer binding the input/output.
+            bindings (list[int] | None): A list of integer binding the
+                input/output for the binding-index API; None for the tensor
+                API, whose addresses are set on the context (enqueueV3).
         """
-        self.context.execute_async_v2(bindings,
-                                      torch.cuda.current_stream().cuda_stream)
+        stream = torch.cuda.current_stream().cuda_stream
+        if bindings is None:
+            self.context.execute_async_v3(stream)
+        else:
+            self.context.execute_async_v2(bindings, stream)

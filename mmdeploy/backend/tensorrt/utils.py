@@ -140,8 +140,15 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
         >>>             })
     """
 
-    if int8_mode or device_id != 0:
-        import pycuda.autoinit  # noqa:F401
+    # TensorRT 10.x/11 builds strongly typed networks only (no FP16/INT8
+    # builder flags, no calibrators); the precision goes into the ONNX model.
+    strongly_typed = not is_weakly_typed_supported()
+    if (int8_mode and not strongly_typed) or device_id != 0:
+        try:
+            import pycuda.autoinit  # noqa:F401
+        except ImportError:
+            import torch
+            torch.cuda.set_device(device_id)
 
     if device_id != 0:
         import os
@@ -164,9 +171,21 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
 
     # TODO: use TorchAllocator as builder.gpu_allocator
 
-    EXPLICIT_BATCH = 1 << (int)(
-        trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
-    network = builder.create_network(EXPLICIT_BATCH)
+    # EXPLICIT_BATCH is the only mode since TensorRT 10 (flag removed)
+    network_flags = 0
+    if hasattr(trt.NetworkDefinitionCreationFlag, 'EXPLICIT_BATCH'):
+        network_flags = 1 << (int)(
+            trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+    network = builder.create_network(network_flags)
+
+    if strongly_typed and (fp16_mode or int8_mode):
+        onnx_model = _apply_onnx_precision(
+            onnx_model,
+            output_file_prefix,
+            fp16_mode=fp16_mode,
+            int8_mode=int8_mode,
+            int8_param=int8_param,
+            fp16_config=kwargs.get('fp16_config', None))
 
     # parse onnx
     parser = trt.OnnxParser(network, trt_logger)
@@ -197,7 +216,7 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
         config.max_workspace_size = max_workspace_size
 
     cuda_version = search_cuda_version()
-    if cuda_version is not None:
+    if cuda_version is not None and hasattr(trt.TacticSource, 'CUBLAS_LT'):
         version_major = int(cuda_version.split('.')[0])
         if version_major < 11:
             # cu11 support cublasLt, so cudnn heuristic tactic should disable CUBLAS_LT # noqa E501
@@ -215,14 +234,14 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
     if config.add_optimization_profile(profile) < 0:
         logger.warning(f'Invalid optimization profile {profile}.')
 
-    if fp16_mode:
+    if fp16_mode and not strongly_typed:
         if not getattr(builder, 'platform_has_fast_fp16', True):
             logger.warning('Platform does not has fast native fp16.')
         if version.parse(trt.__version__) < version.parse('8'):
             builder.fp16_mode = fp16_mode
         config.set_flag(trt.BuilderFlag.FP16)
 
-    if int8_mode:
+    if int8_mode and not strongly_typed:
         if not getattr(builder, 'platform_has_fast_int8', True):
             logger.warning('Platform does not has fast native int8.')
         from .calib_utils import HDF5Calibrator
@@ -249,6 +268,81 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
 
     save(engine, output_file_prefix + '.engine')
     return engine
+
+
+def is_weakly_typed_supported() -> bool:
+    """Whether the builder takes precision flags (TensorRT < 11).
+
+    TensorRT 11 removed weak typing: `BuilderFlag.FP16/INT8` and the INT8
+    calibrators are gone and every network is strongly typed.
+    """
+    return hasattr(trt.BuilderFlag, 'FP16')
+
+
+def _apply_onnx_precision(onnx_model: Union[str, onnx.ModelProto],
+                          output_file_prefix: str,
+                          fp16_mode: bool = False,
+                          int8_mode: bool = False,
+                          int8_param: Optional[dict] = None,
+                          fp16_config: Optional[dict] = None):
+    """Put the requested precision into the ONNX model for a strongly typed
+    TensorRT network.
+
+    - fp16_mode: FP16 weights and activations, FP32 inputs/outputs and FP32
+      custom ops (plugins), see `mmdeploy.backend.onnx_precision`.
+    - int8_mode: explicit quantization: QDQ nodes with symmetric INT8
+      activations and weights, calibrated on the calibration file that the
+      deploy config creates (the replacement of the removed IInt8Calibrator).
+      Layers that are not quantized run in FP32.
+
+    Returns:
+        onnx.ModelProto: The converted model.
+    """
+    import tempfile
+
+    from mmdeploy.backend.onnx_precision import (convert_onnx_to_fp16,
+                                                 quantize_onnx_int8)
+    logger = get_root_logger()
+    if int8_mode:
+        int8_param = dict(int8_param or dict())
+        assert 'calib_file' in int8_param, \
+            'TensorRT INT8 needs calibration data: set calib_config=dict(' \
+            'create_calib=True, calib_file=...) in the deploy config.'
+        quant_cfg = dict(
+            quant_mode='static',
+            calibrate_method='minmax',
+            per_channel=True,
+            reduce_range=False,
+            activation_type='int8',
+            weight_type='int8',
+            symmetric_activation=True,
+            symmetric_weight=True)
+        quant_cfg.update(int8_param.get('quant_config', dict()))
+        if fp16_mode:
+            logger.warning('TensorRT >= 11 builds strongly typed networks: '
+                           'with int8_mode the layers that are not quantized '
+                           'run in FP32, fp16_mode is ignored.')
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src = onnx_model
+            if isinstance(onnx_model, onnx.ModelProto):
+                src = os.path.join(tmp_dir, 'fp32.onnx')
+                onnx.save(onnx_model, src)
+            dst = os.path.join(tmp_dir, 'int8.onnx')
+            quantize_onnx_int8(
+                src,
+                dst,
+                calib_file=int8_param['calib_file'],
+                model_type=int8_param.get('model_type', 'end2end'),
+                **quant_cfg)
+            model = onnx.load(dst)
+        logger.info('Quantized the ONNX model to INT8 (QDQ) for TensorRT.')
+        return model
+
+    fp16_cfg = dict(keep_io_types=True)
+    fp16_cfg.update(fp16_config or dict())
+    model = convert_onnx_to_fp16(onnx_model, **fp16_cfg)
+    logger.info('Converted the ONNX model to FP16 for TensorRT.')
+    return model
 
 
 def get_trt_log_level() -> trt.Logger.Severity:

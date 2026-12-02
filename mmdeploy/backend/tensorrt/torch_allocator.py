@@ -60,3 +60,22 @@ class TorchAllocator(trt.IGpuAllocator):
         self.caching_delete(memory)
         self.mems.discard(memory)
         return True
+
+    # TensorRT 10+ calls the asynchronous entry points (and pybind11 needs
+    # every method overridden). PyTorch's caching allocator is already
+    # stream-ordered on the current stream, so delegate to the methods above.
+    def allocate_async(self: trt.IGpuAllocator, size: int, alignment: int,
+                       flags: int, stream: int) -> int:
+        """allocate gpu memory on a stream."""
+        return self.allocate(size, alignment, flags)
+
+    def deallocate_async(self: trt.IGpuAllocator, memory: int,
+                         stream: int) -> bool:
+        """deallocate gpu memory on a stream."""
+        return self.deallocate(memory)
+
+    def reallocate(self: trt.IGpuAllocator, address: int, alignment: int,
+                   new_size: int) -> int:
+        """TensorRT only reallocates memory it got from `allocate`; returning 0
+        tells it the resize is not supported."""
+        return 0
