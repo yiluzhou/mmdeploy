@@ -2,6 +2,10 @@ name: backend-pplnn
 
 on:
   push:
+    # The modernize-2026 and optimize-2026 branches run modernize_test.yml
+    branches-ignore:
+      - modernize-2026
+      - optimize-2026
     paths-ignore:
       - "demo/**"
       - "tools/**"

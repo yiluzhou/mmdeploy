@@ -1,0 +1,94 @@
+name: modernize_test
+
+on:
+  push:
+    branches:
+      - modernize-2026
+      - optimize-2026
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# MMEngine, MMCV and the codebases are installed from the forks' branches by
+# scripts/install_deps.sh (no released wheels support this stack). Hosted
+# runners have no GPU: the tests run on the CPU with ONNX Runtime, and the
+# TensorRT tests are skipped.
+env:
+  ORT_VERSION: 1.32.0
+  # SHA256 of microsoft.ml.onnxruntime.1.32.0.nupkg from api.nuget.org
+  ORT_SHA256: a9150bc2992cbbb6722070da9910e1ffa989a8bfc67bdd5bb8e745ca755641db
+
+jobs:
+  build_cpu:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: '3.13'
+            torch: 2.10.0
+            torchvision: 0.25.0
+          - python-version: '3.13'
+            torch: 2.15.0
+            torchvision: 0.29.2
+          - python-version: '3.14'
+            torch: 2.15.0
+            torchvision: 0.29.2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install PyTorch
+        run: |
+          python -m pip install -U pip
+          pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} --index-url https://download.pytorch.org/whl/cpu
+      - name: Install MMEngine, MMCV and the codebases
+        run: bash .github/workflows/scripts/install_deps.sh
+      - name: Install ONNX and ONNX Runtime
+        run: |
+          pip install onnx==1.23.2 onnxruntime==${ORT_VERSION} onnxconverter-common==1.16.0 h5py
+          pip install -r requirements/tests.txt
+      - name: Get the ONNX Runtime C/C++ package
+        # The official NuGet package, laid out like the onnxruntime-linux-x64
+        # release archive (include/ and lib/).
+        run: |
+          ORT_DIR=$RUNNER_TEMP/onnxruntime-linux-x64-${ORT_VERSION}
+          wget -q -O $RUNNER_TEMP/ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg
+          echo "${ORT_SHA256}  $RUNNER_TEMP/ort.nupkg" | sha256sum -c -
+          unzip -q $RUNNER_TEMP/ort.nupkg -d $RUNNER_TEMP/ort-nupkg
+          mkdir -p $ORT_DIR/lib
+          cp -r $RUNNER_TEMP/ort-nupkg/build/native/include $ORT_DIR/
+          cp $RUNNER_TEMP/ort-nupkg/runtimes/linux-x64/native/*.so $ORT_DIR/lib/
+          (cd $ORT_DIR/lib && mv libonnxruntime.so libonnxruntime.so.${ORT_VERSION} && ln -s libonnxruntime.so.${ORT_VERSION} libonnxruntime.so.1 && ln -s libonnxruntime.so.1 libonnxruntime.so)
+          echo "ONNXRUNTIME_DIR=$ORT_DIR" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=$ORT_DIR/lib" >> $GITHUB_ENV
+      - name: Build the ONNX Runtime custom ops
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMMDEPLOY_TARGET_DEVICES=cpu -DMMDEPLOY_TARGET_BACKENDS=ort \
+            -DONNXRUNTIME_DIR=$ONNXRUNTIME_DIR
+          cmake --build build -j 4
+          cmake --install build
+      - name: Build and install
+        run: |
+          pip install --no-build-isolation -e .
+          python -c 'import mmdeploy.apis.onnxruntime as ort_api; assert ort_api.is_available(with_custom_ops=True)'
+      - name: Run unittests
+        # One pytest process per directory, as the rewriter registries are
+        # global; report every failing directory before failing the step.
+        run: |
+          failed=""
+          for d in test_core test_utils test_apis test_pytorch test_mmcv \
+              test_backend test_ops test_codebase/test_mmpretrain \
+              test_codebase/test_mmdet test_codebase/test_mmpose; do
+            python -m pytest -q -p no:cacheprovider tests/$d || failed="$failed $d"
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+      - name: Convert models to ONNX Runtime FP32, FP16 and INT8
+        run: WORK_DIR=$RUNNER_TEMP/convert bash .github/workflows/scripts/convert_models.sh
