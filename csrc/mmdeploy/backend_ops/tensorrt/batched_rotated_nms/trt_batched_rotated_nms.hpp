@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "trt_plugin_helper.hpp"
 #include "trt_plugin_base.hpp"
+#include "trt_plugin_helper.hpp"
 namespace mmdeploy {
 class TRTBatchedRotatedNMS : public TRTPluginBase {
  public:

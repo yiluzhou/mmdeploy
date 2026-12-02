@@ -6,8 +6,8 @@
 #include <string>
 #include <vector>
 
-#include "trt_plugin_helper.hpp"
 #include "trt_plugin_base.hpp"
+#include "trt_plugin_helper.hpp"
 namespace mmdeploy {
 
 enum NMSReturnType { RETURN_DETS = 1, RETURN_INDEX = 1 << 1 };

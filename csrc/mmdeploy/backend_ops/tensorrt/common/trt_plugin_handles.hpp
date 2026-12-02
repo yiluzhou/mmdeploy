@@ -14,8 +14,8 @@ namespace mmdeploy {
 //
 // Copies start empty, so a cloned plugin never shares (or double-frees) the
 // handle of the plugin it was cloned from.
-template <typename Handle, typename Status, Status (*Create)(Handle *),
-          Status (*Destroy)(Handle), Status kSuccess>
+template <typename Handle, typename Status, Status (*Create)(Handle *), Status (*Destroy)(Handle),
+          Status kSuccess>
 class PluginHandle {
  public:
   PluginHandle() = default;
@@ -45,8 +45,8 @@ class PluginHandle {
   Handle owned_{nullptr};
 };
 
-using PluginCublasHandle = PluginHandle<cublasHandle_t, cublasStatus_t, cublasCreate,
-                                        cublasDestroy, CUBLAS_STATUS_SUCCESS>;
+using PluginCublasHandle = PluginHandle<cublasHandle_t, cublasStatus_t, cublasCreate, cublasDestroy,
+                                        CUBLAS_STATUS_SUCCESS>;
 using PluginCudnnHandle =
     PluginHandle<cudnnHandle_t, cudnnStatus_t, cudnnCreate, cudnnDestroy, CUDNN_STATUS_SUCCESS>;
 

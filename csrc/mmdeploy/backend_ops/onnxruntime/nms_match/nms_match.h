@@ -5,12 +5,12 @@
 #include <assert.h>
 #include <onnxruntime_cxx_api.h>
 
-#include "ort_utils.h"
-
 #include <cmath>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "ort_utils.h"
 
 namespace mmdeploy {
 struct NMSMatchKernel {
