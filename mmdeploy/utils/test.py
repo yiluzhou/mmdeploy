@@ -19,6 +19,10 @@ try:
 except Exception:
     from torch.testing import assert_allclose as torch_assert_close
 
+# Registers the rewriters of the ONNX export (custom passes, and disabling
+# torch's autograd Function inlining) that `mmdeploy.apis.onnx.export` uses,
+# so models exported here go through the same path.
+import mmdeploy.apis.onnx.optimizer  # noqa: F401,F403
 import mmdeploy.codebase  # noqa: F401,F403
 from mmdeploy.core import RewriterContext, patch_model
 from mmdeploy.utils import (IR, Backend, get_backend, get_dynamic_axes,
