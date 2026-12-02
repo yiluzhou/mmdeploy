@@ -1,5 +1,6 @@
 // Copyright (c) OpenMMLab. All rights reserved.
 
+#include <algorithm>
 #include <array>
 
 #include "mmdeploy/core/utils/formatter.h"

@@ -2,6 +2,8 @@
 
 #include "mmdeploy/core/graph.h"
 
+#include <algorithm>
+
 #include "mmdeploy/archive/value_archive.h"
 #include "mmdeploy/core/registry.h"
 #include "mmdeploy/graph/common.h"
