@@ -9,10 +9,13 @@ from torch.onnx.symbolic_helper import _unimplemented
 from torch.onnx.symbolic_opset9 import unused
 
 from mmdeploy.core import FUNCTION_REWRITER
+from mmdeploy.utils import get_torch_onnx_symbolic_path
 
 
 @FUNCTION_REWRITER.register_rewriter(
-    func_name='torch.onnx.symbolic_opset9._generic_rnn', backend='ncnn')
+    func_name=get_torch_onnx_symbolic_path('symbolic_opset9') +
+    '._generic_rnn',
+    backend='ncnn')
 def generic_rnn__ncnn(g,
                       variant,
                       input,

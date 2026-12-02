@@ -56,8 +56,14 @@ def roi_align_default(g, input: Tensor, rois: Tensor, output_size: List[int],
             mode_s=pool_mode,
             aligned_i=aligned)
     else:
-        from torch.onnx.symbolic_opset9 import _cast_Long
         from torch.onnx.symbolic_opset11 import add, select
+
+        def _cast_Long(g, input, non_blocking):
+            # Same as torch.onnx.symbolic_opset9._cast_Long, which is not
+            # re-exported by torch.onnx since PyTorch 2.9.
+            return g.op(
+                'Cast', input, to_i=torch.onnx.TensorProtoDataType.INT64)
+
         ir_cfg = get_ir_config(ctx.cfg)
         opset_version = ir_cfg.get('opset_version', 11)
         if opset_version < 13:

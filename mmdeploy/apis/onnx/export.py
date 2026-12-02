@@ -7,7 +7,8 @@ import torch
 
 from mmdeploy.apis.core import PIPELINE_MANAGER
 from mmdeploy.core import RewriterContext, patch_model
-from mmdeploy.utils import IR, Backend, get_ir_config, get_root_logger
+from mmdeploy.utils import (IR, Backend, get_ir_config, get_root_logger,
+                            get_torch_onnx_export_kwargs)
 from .optimizer import *  # noqa
 from .passes import optimize_onnx
 
@@ -145,7 +146,8 @@ def export(model: torch.nn.Module,
             opset_version=opset_version,
             dynamic_axes=dynamic_axes,
             keep_initializers_as_inputs=keep_initializers_as_inputs,
-            verbose=verbose)
+            verbose=verbose,
+            **get_torch_onnx_export_kwargs())
 
         if input_metas is not None:
             patched_model.forward = model_forward

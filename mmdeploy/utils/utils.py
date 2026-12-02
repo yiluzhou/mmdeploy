@@ -126,3 +126,50 @@ def get_file_path(prefix, candidates) -> str:
             lib_path = paths[0]
             return lib_path
     return ''
+
+
+def get_torch_onnx_symbolic_path(module: str) -> str:
+    """Get the import path of a TorchScript-exporter module of `torch.onnx`.
+
+    Since PyTorch 2.9 the TorchScript exporter lives in
+    `torch.onnx._internal.torchscript_exporter`; `torch.onnx.symbolic_opset11`
+    and friends only re-export its public names. Rewriters of private
+    functions (e.g. `_prepare_onnx_paddings`) must patch the real module.
+
+    Args:
+        module (str): Module name, e.g. 'symbolic_opset11'.
+
+    Returns:
+        str: e.g. 'torch.onnx._internal.torchscript_exporter.symbolic_opset11'
+            on new PyTorch, 'torch.onnx.symbolic_opset11' on old PyTorch.
+    """
+    import importlib.util
+    try:
+        internal = 'torch.onnx._internal.torchscript_exporter'
+        if importlib.util.find_spec(f'{internal}.{module}') is not None:
+            return f'{internal}.{module}'
+    except ModuleNotFoundError:
+        pass
+    return f'torch.onnx.{module}'
+
+
+def get_torch_onnx_export_kwargs() -> dict:
+    """Extra keyword arguments that select the TorchScript ONNX exporter.
+
+    MMDeploy rewrites TorchScript symbolic functions and graph passes, so it
+    needs the TorchScript-based exporter. PyTorch 2.9 made the dynamo-based
+    exporter the default of `torch.onnx.export`; ask for the TorchScript one
+    explicitly where the argument exists.
+
+    Returns:
+        dict: `{'dynamo': False}` on PyTorch versions that take the argument,
+            otherwise an empty dict.
+    """
+    import inspect
+
+    import torch
+    try:
+        params = inspect.signature(torch.onnx.export).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {'dynamo': False} if 'dynamo' in params else {}

@@ -7,7 +7,7 @@ from typing import (Any, Callable, Dict, List, MutableSequence, Optional,
 from mmdeploy.utils import IR, Backend, get_root_logger
 from .rewriter_utils import (Checker, ContextCaller, RewriterRegistry,
                              copy_function, get_frame_func, get_func_qualname,
-                             import_function)
+                             import_function, import_path_namespace)
 
 try:
     try:
@@ -67,16 +67,11 @@ def _set_func(origin_func_path: str,
 
     # Import necessary module
     split_path = origin_func_path.split('.')
-    for i in range(len(split_path), 0, -1):
-        try:
-            exec('import {}'.format('.'.join(split_path[:i])))
-            break
-        except Exception:
-            continue
-    origin_func = eval(origin_func_path)
+    namespace = import_path_namespace(origin_func_path)
+    origin_func = eval(origin_func_path, namespace)
     method_class = False
     if len(split_path) > 1:
-        module_or_class = eval('.'.join(split_path[:-1]))
+        module_or_class = eval('.'.join(split_path[:-1]), namespace)
         if isinstance(module_or_class, type):
             method_class = True
     # Assign function
@@ -86,7 +81,8 @@ def _set_func(origin_func_path: str,
             rewrite_func,
             ignore_refs=ignore_refs,
             ignore_keys=ignore_keys)
-    exec(f'{origin_func_path} = rewrite_func')
+    namespace['__mmdeploy_rewrite_func'] = rewrite_func
+    exec(f'{origin_func_path} = __mmdeploy_rewrite_func', namespace)
 
 
 def _del_func(path: str):
@@ -99,8 +95,9 @@ def _del_func(path: str):
     split_path = path.split('.')
     for i in range(len(split_path), 0, -1):
         try:
-            exec('import {}'.format('.'.join(split_path[:i])))
-            exec(f'del {path}')
+            namespace = dict()
+            exec('import {}'.format('.'.join(split_path[:i])), namespace)
+            exec(f'del {path}', namespace)
             break
         except Exception:
             continue

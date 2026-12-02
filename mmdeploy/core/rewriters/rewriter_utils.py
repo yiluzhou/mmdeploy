@@ -11,6 +11,30 @@ import mmdeploy
 from mmdeploy.utils.constants import IR, Backend
 
 
+def import_path_namespace(path: str) -> Dict[str, Any]:
+    """Import the longest importable module prefix of a dotted path.
+
+    The imports go into an explicit namespace for `eval`/`exec`: since
+    Python 3.13 (PEP 667) an `exec('import x')` inside a function no longer
+    makes `x` visible to a later `eval` in that function.
+
+    Args:
+        path (str): A dotted path such as 'torch.onnx.utils._model_to_graph'.
+
+    Returns:
+        dict: A globals dict in which the path can be evaluated.
+    """
+    namespace = dict()
+    split_path = path.split('.')
+    for i in range(len(split_path), 0, -1):
+        try:
+            exec('import {}'.format('.'.join(split_path[:i])), namespace)
+            break
+        except Exception:
+            continue
+    return namespace
+
+
 def eval_with_import(path: str) -> Any:
     """Evaluate the string as Python script.
 
@@ -20,14 +44,8 @@ def eval_with_import(path: str) -> Any:
     Returns:
         Any: The result of evaluation.
     """
-    split_path = path.split('.')
-    for i in range(len(split_path), 0, -1):
-        try:
-            exec('import {}'.format('.'.join(split_path[:i])))
-            break
-        except Exception:
-            continue
-    return eval(path)
+    namespace = import_path_namespace(path)
+    return eval(path, namespace)
 
 
 def import_function(path: str) -> Tuple[Callable, Optional[type]]:
@@ -43,17 +61,12 @@ def import_function(path: str) -> Tuple[Callable, Optional[type]]:
             None.
     """
     split_path = path.split('.')
-    for i in range(len(split_path), 0, -1):
-        try:
-            exec('import {}'.format('.'.join(split_path[:i])))
-            break
-        except Exception:
-            continue
+    namespace = import_path_namespace(path)
 
-    obj = eval(path)
+    obj = eval(path, namespace)
 
     # The path that might be a class
-    previous_obj = eval('.'.join(split_path[:-1]))
+    previous_obj = eval('.'.join(split_path[:-1]), namespace)
 
     # Check if the path leads to a class
     if inspect.isclass(previous_obj):

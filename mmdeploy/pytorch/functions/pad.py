@@ -4,12 +4,14 @@ import torch.onnx.symbolic_helper as sym_help
 from packaging.version import parse as version_parse
 
 from mmdeploy.core import FUNCTION_REWRITER
+from mmdeploy.utils import get_torch_onnx_symbolic_path
 
 
 # modified from
 # https://github.com/pytorch/pytorch/blob/65a37923f9b14c7c9e80535d771ef9e4e92d0502/torch/onnx/symbolic_opset11.py
 @FUNCTION_REWRITER.register_rewriter(
-    func_name='torch.onnx.symbolic_opset11._prepare_onnx_paddings',
+    func_name=get_torch_onnx_symbolic_path('symbolic_opset11') +
+    '._prepare_onnx_paddings',
     backend='tensorrt')
 def _prepare_onnx_paddings__tensorrt(g, input, pad):
     """Rewrite `_prepare_onnx_paddings` for TensorRT backend.

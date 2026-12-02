@@ -8,7 +8,7 @@ from pyppeteer import launch
 from torchvision.models import resnet18
 
 from mmdeploy.core import FUNCTION_REWRITER, RewriterContext, patch_model
-from mmdeploy.utils import get_root_logger
+from mmdeploy.utils import get_root_logger, get_torch_onnx_export_kwargs
 
 
 @FUNCTION_REWRITER.register_rewriter(
@@ -33,14 +33,16 @@ def rewrite_resnet18(original_path: str, rewritten_path: str):
     original_model = resnet18(pretrained=False)
 
     # export original model
-    torch.onnx.export(original_model, inputs, original_path)
+    torch.onnx.export(original_model, inputs, original_path,
+                      **get_torch_onnx_export_kwargs())
 
     # patch model
     patched_model = patch_model(original_model, cfg={}, backend='default')
 
     # export rewritten onnx under a rewriter context manager
     with RewriterContext(cfg={}, backend='default'), torch.no_grad():
-        torch.onnx.export(patched_model, inputs, rewritten_path)
+        torch.onnx.export(patched_model, inputs, rewritten_path,
+                          **get_torch_onnx_export_kwargs())
 
 
 def screen_size():

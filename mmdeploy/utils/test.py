@@ -22,7 +22,8 @@ except Exception:
 import mmdeploy.codebase  # noqa: F401,F403
 from mmdeploy.core import RewriterContext, patch_model
 from mmdeploy.utils import (IR, Backend, get_backend, get_dynamic_axes,
-                            get_ir_config, get_onnx_config)
+                            get_ir_config, get_onnx_config,
+                            get_torch_onnx_export_kwargs)
 
 
 def backend_checker(backend: Backend, require_plugin: bool = False):
@@ -344,7 +345,8 @@ def get_onnx_model(wrapped_model: nn.Module,
             output_names=output_names,
             opset_version=11,
             dynamic_axes=dynamic_axes,
-            keep_initializers_as_inputs=False)
+            keep_initializers_as_inputs=False,
+            **get_torch_onnx_export_kwargs())
     return onnx_file_path
 
 
