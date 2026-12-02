@@ -13,6 +13,13 @@ support this stack, so they are installed from their `modernize-2026`
 branches. The sections further down describe the older stack and do not apply
 to this branch.
 
+**This is the `optimize-2026` branch**: `modernize-2026` plus opt-in options
+for faster inference with the Python backend wrappers and shorter TensorRT
+engine builds, described in [Faster inference](02-how-to-run/faster_inference.md).
+Without these options it gives the same results as `modernize-2026`. The
+steps below install this branch of MMDeploy; MMEngine, MMCV and the
+codebases still come from their `modernize-2026` branches.
+
 Tested combinations (Linux):
 
 | Python | PyTorch | CUDA       | ONNX Runtime       | TensorRT  | Where                     |
@@ -126,7 +133,7 @@ export CUDA_HOME=$CONDA_PREFIX
 pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu134
 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 
-git clone -b modernize-2026 --recursive https://github.com/yiluzhou/mmdeploy.git
+git clone -b optimize-2026 --recursive https://github.com/yiluzhou/mmdeploy.git
 cd mmdeploy
 
 # MMEngine, MMCV (with CUDA operators), MMPretrain, MMDetection and MMPose
@@ -161,7 +168,7 @@ installed on the system:
 export CUDA_HOME=/usr/local/cuda-13.4   # or wherever your toolkit is
 export PATH=$CUDA_HOME/bin:$PATH
 
-git clone -b modernize-2026 --recursive https://github.com/yiluzhou/mmdeploy.git
+git clone -b optimize-2026 --recursive https://github.com/yiluzhou/mmdeploy.git
 cd mmdeploy
 uv venv --python 3.13
 source .venv/bin/activate
@@ -243,7 +250,7 @@ conda activate mmdeploy-cpu
 
 pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
 
-git clone -b modernize-2026 --recursive https://github.com/yiluzhou/mmdeploy.git
+git clone -b optimize-2026 --recursive https://github.com/yiluzhou/mmdeploy.git
 cd mmdeploy
 export MAX_JOBS=8
 bash tools/scripts/install_openmmlab.sh     # MMCV with its CPU operators
@@ -286,15 +293,15 @@ docker run --rm --gpus all ubuntu nvidia-smi -L
 
 Docker Desktop for Windows supports GPUs through WSL2 without the toolkit.
 
-**2. Build an image.** [docker/GPU/Dockerfile](https://github.com/yiluzhou/mmdeploy/blob/modernize-2026/docker/GPU/Dockerfile)
+**2. Build an image.** [docker/GPU/Dockerfile](https://github.com/yiluzhou/mmdeploy/blob/optimize-2026/docker/GPU/Dockerfile)
 starts from the official PyTorch image (PyTorch 2.15.0, CUDA 13.4, cuDNN 9,
 Python 3.12) and adds ONNX Runtime GPU 1.32 and TensorRT 11.5;
-[docker/CPU/Dockerfile](https://github.com/yiluzhou/mmdeploy/blob/modernize-2026/docker/CPU/Dockerfile)
+[docker/CPU/Dockerfile](https://github.com/yiluzhou/mmdeploy/blob/optimize-2026/docker/CPU/Dockerfile)
 starts from `python:3.13-bookworm` with CPU PyTorch and ONNX Runtime 1.32.
 Each builds MMCV, MMDeploy's custom operators and the SDK (C++ and Python):
 
 ```shell
-git clone -b modernize-2026 https://github.com/yiluzhou/mmdeploy.git
+git clone -b optimize-2026 https://github.com/yiluzhou/mmdeploy.git
 cd mmdeploy
 docker build -t mmdeploy:gpu --build-arg TORCH_CUDA_ARCH_LIST=8.6 docker/GPU/
 docker build -t mmdeploy:cpu docker/CPU/
@@ -307,8 +314,8 @@ docker build -t mmdeploy:cpu docker/CPU/
 | `PYTHON`                 | `3.13`                              | CPU   | Base image `python:${PYTHON}-bookworm`.                                                            |
 | `PYTORCH`, `TORCHVISION` | `2.15.0`, `0.29.2`                  | CPU   | CPU PyTorch and torchvision versions.                                                              |
 | `FORK`                   | `https://github.com/yiluzhou`       | both  | Where the repositories are cloned from.                                                            |
-| `BRANCH`                 | `modernize-2026`                    | both  | Branch of MMEngine, MMCV, MMPretrain, MMDetection, MMPose and (by default) MMDeploy.               |
-| `MMDEPLOY_BRANCH`        | `$BRANCH`                           | both  | Branch of MMDeploy.                                                                                |
+| `BRANCH`                 | `modernize-2026`                    | both  | Branch of MMEngine, MMCV, MMPretrain, MMDetection and MMPose.                                      |
+| `MMDEPLOY_BRANCH`        | `optimize-2026`                     | both  | Branch of MMDeploy.                                                                                |
 | `MAX_JOBS`               | `8`                                 | both  | Parallel compile jobs.                                                                             |
 
 **3. Run a container**, with a folder for the converted models and the

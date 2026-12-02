@@ -53,8 +53,12 @@ MMPose, adds FP16 and INT8 deploy configs for ONNX Runtime, and has Docker
 images for the GPU and the CPU ([docker/GPU](docker/GPU/Dockerfile),
 [docker/CPU](docker/CPU/Dockerfile)). See
 [Python 3.13+ and PyTorch 2.10+](docs/en/get_started.md#python-313-and-pytorch-210-modernize-2026-branch)
-for Conda, uv, CPU-only and Docker instructions. The rest of this page
-describes the original stack.
+for Conda, uv, CPU-only and Docker instructions. The `optimize-2026` branch
+(this one) adds opt-in CUDA graphs for TensorRT and ONNX Runtime, up to 4 times
+faster for small models at batch 1 with the same results, and a TensorRT timing cache for
+faster engine builds; see
+[Faster inference](docs/en/02-how-to-run/faster_inference.md). The rest of
+this page describes the original stack.
 
 The MMDeploy 1.x has been released, which is adapted to upstream codebases from OpenMMLab 2.0. Please **align the version** when using it.
 The default branch has been switched to `main` from `master`. MMDeploy 0.x (`master`) will be deprecated and new features will only be added to MMDeploy 1.x (`main`) in future.
