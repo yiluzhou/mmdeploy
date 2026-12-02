@@ -63,15 +63,13 @@ class ONNXRuntimeManager(BaseBackendManager):
         if not cls.is_available():
             return 'None'
         else:
-            import pkg_resources
+            import importlib.metadata
             try:
-                ort_version = pkg_resources.get_distribution(
-                    'onnxruntime').version
+                ort_version = importlib.metadata.version('onnxruntime')
             except Exception:
                 ort_version = 'None'
             try:
-                ort_gpu_version = pkg_resources.get_distribution(
-                    'onnxruntime-gpu').version
+                ort_gpu_version = importlib.metadata.version('onnxruntime-gpu')
             except Exception:
                 ort_gpu_version = 'None'
 
@@ -87,7 +85,7 @@ class ONNXRuntimeManager(BaseBackendManager):
         Returns:
             str: Info about the environment.
         """
-        import pkg_resources
+        import importlib.metadata
 
         try:
             if cls.is_available():
@@ -96,13 +94,12 @@ class ONNXRuntimeManager(BaseBackendManager):
                     if ops_available else 'NotAvailable'
 
                 try:
-                    ort_version = pkg_resources.get_distribution(
-                        'onnxruntime').version
+                    ort_version = importlib.metadata.version('onnxruntime')
                 except Exception:
                     ort_version = 'None'
                 try:
-                    ort_gpu_version = pkg_resources.get_distribution(
-                        'onnxruntime-gpu').version
+                    ort_gpu_version = importlib.metadata.version(
+                        'onnxruntime-gpu')
                 except Exception:
                     ort_gpu_version = 'None'
 

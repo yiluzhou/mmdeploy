@@ -1,6 +1,5 @@
 import os
 
-from pkg_resources import parse_version
 from setuptools import find_packages, setup
 
 EXT_TYPE = ''
@@ -23,9 +22,12 @@ def readme():
 
 
 def get_version():
+    # exec into an explicit namespace: writes to locals() inside a function
+    # are not visible through locals() on Python 3.13 (PEP 667).
+    namespace = {}
     with open(os.path.join(pwd, version_file), 'r') as f:
-        exec(compile(f.read(), version_file, 'exec'))
-    return locals()['__version__']
+        exec(compile(f.read(), version_file, 'exec'), namespace)
+    return namespace['__version__']
 
 
 def parse_requirements(fname='requirements.txt', with_version=True):
@@ -114,6 +116,7 @@ def get_extensions():
         import glob
         import platform
 
+        from packaging.version import parse as parse_version
         from torch.utils.cpp_extension import CppExtension
 
         try:
@@ -140,11 +143,11 @@ def get_extensions():
         # environment, the compiler will choose the appropriate compiler
         # to compile those cpp files, so there is no need to add the
         # argument
+        # Newer PyTorch adds the standard it needs itself (C++17, and C++20
+        # since PyTorch 2.10); forcing C++17 here breaks those builds.
         if platform.system() != 'Windows':
             if parse_version(torch.__version__) <= parse_version('1.12.1'):
                 extra_compile_args['cxx'] = ['-std=c++14']
-            else:
-                extra_compile_args['cxx'] = ['-std=c++17']
 
         include_dirs = []
 
@@ -201,6 +204,12 @@ if __name__ == '__main__':
             'Programming Language :: Python :: 3.6',
             'Programming Language :: Python :: 3.7',
             'Programming Language :: Python :: 3.8',
+            'Programming Language :: Python :: 3.9',
+            'Programming Language :: Python :: 3.10',
+            'Programming Language :: Python :: 3.11',
+            'Programming Language :: Python :: 3.12',
+            'Programming Language :: Python :: 3.13',
+            'Programming Language :: Python :: 3.14',
         ],
         license='Apache License 2.0',
         setup_requires=parse_requirements('requirements/build.txt'),

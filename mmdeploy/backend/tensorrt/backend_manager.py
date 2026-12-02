@@ -59,9 +59,11 @@ class TensorRTManager(BaseBackendManager):
         if not cls.is_available():
             return 'None'
         else:
-            import pkg_resources
+            # The pip wheels are named tensorrt, tensorrt-cu12, tensorrt-cu13
+            # and the tarball wheel tensorrt; the module knows its version.
             try:
-                return pkg_resources.get_distribution('tensorrt').version
+                import tensorrt
+                return tensorrt.__version__
             except Exception:
                 return 'None'
 

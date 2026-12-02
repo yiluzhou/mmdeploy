@@ -61,17 +61,15 @@ class RKNNManager(BaseBackendManager):
         if not cls.is_available():
             return 'None'
         else:
-            import pkg_resources
+            import importlib.metadata
             rknn_version = None
             rknn2_version = None
             try:
-                rknn_version = pkg_resources.get_distribution(
-                    'rknn-toolkit').version
+                rknn_version = importlib.metadata.version('rknn-toolkit')
             except Exception:
                 pass
             try:
-                rknn2_version = pkg_resources.get_distribution(
-                    'rknn-toolkit2').version
+                rknn2_version = importlib.metadata.version('rknn-toolkit2')
             except Exception:
                 pass
             if rknn2_version is not None:
@@ -87,18 +85,16 @@ class RKNNManager(BaseBackendManager):
         Returns:
             str: Info about the environment.
         """
-        import pkg_resources
+        import importlib.metadata
         try:
             rknn_version = 'None'
             rknn2_version = 'None'
             try:
-                rknn_version = pkg_resources.get_distribution(
-                    'rknn-toolkit').version
+                rknn_version = importlib.metadata.version('rknn-toolkit')
             except Exception:
                 pass
             try:
-                rknn2_version = pkg_resources.get_distribution(
-                    'rknn-toolkit2').version
+                rknn2_version = importlib.metadata.version('rknn-toolkit2')
             except Exception:
                 pass
 

@@ -72,9 +72,9 @@ class VACCManager(BaseBackendManager):
         if not cls.is_available():
             return 'None'
         else:
-            import pkg_resources
+            import importlib.metadata
             try:
-                return pkg_resources.get_distribution('vacc').version
+                return importlib.metadata.version('vacc')
             except Exception:
                 return 'None'
 

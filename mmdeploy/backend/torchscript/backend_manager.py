@@ -58,9 +58,9 @@ class TorchScriptManager(BaseBackendManager):
         if not cls.is_available():
             return 'None'
         else:
-            import pkg_resources
+            import importlib.metadata
             try:
-                return pkg_resources.get_distribution('torch').version
+                return importlib.metadata.version('torch')
             except Exception:
                 return 'None'
 
