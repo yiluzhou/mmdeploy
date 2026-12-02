@@ -100,6 +100,35 @@ def get_variance_nodes(model: onnx.ModelProto) -> List[str]:
     return names
 
 
+def get_few_channel_convs(model: onnx.ModelProto,
+                          max_channels: int = 4) -> List[str]:
+    """Names of the non-grouped Conv nodes with at most ``max_channels`` input
+    channels, i.e. the convolutions on the input image.
+
+    TensorRT 11 has no INT8 kernel for ResNet's stem (3-channel 7x7 Conv, ReLU
+    and MaxPool fused): "Could not find any implementation". These layers are a
+    small part of the compute, so they stay in floating point.
+    """
+    from onnx import numpy_helper
+    shapes = {init.name: list(init.dims) for init in model.graph.initializer}
+    for node in model.graph.node:
+        if node.op_type == 'Constant':
+            for attr in node.attribute:
+                if attr.name == 'value':
+                    shapes[node.output[0]] = list(
+                        numpy_helper.to_array(attr.t).shape)
+    names = []
+    for node in model.graph.node:
+        if node.op_type != 'Conv' or len(node.input) < 2:
+            continue
+        group = [a.i for a in node.attribute if a.name == 'group']
+        shape = shapes.get(node.input[1])
+        if (not group or group[0] == 1) and shape and len(shape) > 1 and \
+                shape[1] <= max_channels:
+            names.append(node.name)
+    return names
+
+
 def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
                          keep_io_types: bool = True,
                          op_block_list: Optional[Sequence[str]] = None,

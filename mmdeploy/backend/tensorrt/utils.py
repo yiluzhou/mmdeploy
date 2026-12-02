@@ -306,6 +306,8 @@ def _apply_onnx_precision(onnx_model: Union[str, onnx.ModelProto],
     import tempfile
 
     from mmdeploy.backend.onnx_precision import (convert_onnx_to_fp16,
+                                                 get_few_channel_convs,
+                                                 name_unnamed_nodes,
                                                  quantize_onnx_int8)
     logger = get_root_logger()
     if int8_mode:
@@ -321,17 +323,25 @@ def _apply_onnx_precision(onnx_model: Union[str, onnx.ModelProto],
             activation_type='int8',
             weight_type='int8',
             symmetric_activation=True,
-            symmetric_weight=True)
+            symmetric_weight=True,
+            # TensorRT dequantizes INT8/FP8/INT4 only; onnxruntime writes
+            # biases as INT32 with a DequantizeLinear, which the parser
+            # rejects. TensorRT fuses the FP32 bias into the INT8 layer.
+            extra_options=dict(QuantizeBias=False))
         quant_cfg.update(int8_param.get('quant_config', dict()))
         if fp16_mode:
             logger.warning('TensorRT >= 11 builds strongly typed networks: '
                            'with int8_mode the layers that are not quantized '
                            'run in FP32, fp16_mode is ignored.')
         with tempfile.TemporaryDirectory() as tmp_dir:
-            src = onnx_model
-            if isinstance(onnx_model, onnx.ModelProto):
-                src = os.path.join(tmp_dir, 'fp32.onnx')
-                onnx.save(onnx_model, src)
+            model = name_unnamed_nodes(
+                onnx.load(onnx_model) if isinstance(onnx_model, str
+                                                    ) else onnx_model)
+            exclude = list(quant_cfg.get('nodes_to_exclude') or [])
+            quant_cfg['nodes_to_exclude'] = exclude + get_few_channel_convs(
+                model)
+            src = os.path.join(tmp_dir, 'fp32.onnx')
+            onnx.save(model, src)
             dst = os.path.join(tmp_dir, 'int8.onnx')
             quantize_onnx_int8(
                 src,

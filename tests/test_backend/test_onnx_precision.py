@@ -352,3 +352,10 @@ def test_convert_onnx_to_fp16_custom_op_then_cast(tmp_path):
     src = producers[reshape.input[0]]
     assert src.op_type == 'Cast' and src.attribute[0].i == TensorProto.FLOAT16
     onnx.checker.check_model(model)
+
+
+def test_get_few_channel_convs(tmp_path):
+    model = onnx_precision.name_unnamed_nodes(onnx.load(_make_model(tmp_path)))
+    # the only Conv reads the 3-channel input
+    assert onnx_precision.get_few_channel_convs(model) == ['Conv_0']
+    assert onnx_precision.get_few_channel_convs(model, max_channels=2) == []
