@@ -217,3 +217,60 @@ def test_wrapper(backend):
     assert wrapper is not None
     results = run_wrapper(backend, wrapper, test_img)
     assert results is not None
+
+
+def test_tensorrt_cuda_graph(tmp_path):
+    check_backend(Backend.TENSORRT, True)
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA is not available.')
+    from mmdeploy.backend.tensorrt import TRTWrapper, from_onnx
+
+    class ConvModel(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(3, 4, 3, padding=1)
+
+        def forward(self, x):
+            return self.conv(x).relu() + 1
+
+    path = str(tmp_path / 'conv.onnx')
+    with torch.no_grad():
+        torch.onnx.export(
+            ConvModel().eval(),
+            torch.rand(1, 3, 8, 8),
+            path,
+            input_names=['input'],
+            output_names=['output'],
+            opset_version=11,
+            dynamic_axes={'input': {
+                0: 'batch'
+            }},
+            dynamo=False)
+    prefix = str(tmp_path / 'conv')
+    from_onnx(
+        path,
+        prefix, {
+            'input': {
+                'min_shape': [1, 3, 8, 8],
+                'opt_shape': [2, 3, 8, 8],
+                'max_shape': [4, 3, 8, 8]
+            }
+        },
+        max_workspace_size=1 << 26)
+    plain = TRTWrapper(prefix + '.engine')
+    graph = TRTWrapper(prefix + '.engine', cuda_graph=True, max_cuda_graphs=2)
+    for batch in (1, 2, 1, 4, 2):
+        x = torch.rand(batch, 3, 8, 8, device='cuda')
+        # the graph replays the same kernels: identical outputs
+        assert torch.equal(
+            plain({'input': x})['output'],
+            graph({'input': x})['output'])
+    # batch 1 and 2 are captured, batch 4 (a third shape) runs without
+    captured = [k[0][1][0] for k, v in graph._graphs.items() if v is not None]
+    assert sorted(captured) == [1, 2] and len(graph._graphs) == 3
+    # the returned outputs are copies: the next replay does not change them
+    x1 = torch.rand(1, 3, 8, 8, device='cuda')
+    out1 = graph({'input': x1})['output']
+    graph({'input': torch.rand(1, 3, 8, 8, device='cuda')})
+    assert torch.equal(out1, plain({'input': x1})['output'])

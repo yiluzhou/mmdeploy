@@ -31,7 +31,15 @@ class TensorRTManager(BaseBackendManager):
         """
 
         from .wrapper import TRTWrapper
-        return TRTWrapper(engine=backend_files[0], output_names=output_names)
+        cuda_graph = False
+        if deploy_cfg is not None:
+            from mmdeploy.utils import get_backend_config
+            cuda_graph = get_backend_config(deploy_cfg).get(
+                'cuda_graph', False)
+        return TRTWrapper(
+            engine=backend_files[0],
+            output_names=output_names,
+            cuda_graph=cuda_graph)
 
     @classmethod
     def is_available(cls, with_custom_ops: bool = False) -> bool:

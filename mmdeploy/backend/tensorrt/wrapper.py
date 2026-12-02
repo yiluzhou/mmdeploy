@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional, Sequence, Union
 import tensorrt as trt
 import torch
 
-from mmdeploy.utils import Backend
+from mmdeploy.utils import Backend, get_root_logger
 from mmdeploy.utils.timer import TimeCounter
 from ..base import BACKEND_WRAPPER, BaseWrapper
 from .init_plugins import load_tensorrt_plugin
@@ -67,6 +67,17 @@ class TRTWrapper(BaseWrapper):
         output_names (Sequence[str] | None): Names of model outputs  in order.
             Defaults to `None` and the wrapper will load the output names from
             model.
+        device_id (int): The GPU of the engine. Defaults to 0.
+        cuda_graph (bool): Replay the engine as a CUDA graph, captured once
+            per input shape. The graph launches the same kernels with less
+            CPU work per call, so the outputs are identical; it helps most
+            for small models and small batches. The inputs are copied into
+            the graph's buffers and the outputs out of them. Engines whose
+            output shapes depend on the data, or whose plugins cannot be
+            captured, run without a graph. Defaults to False.
+        max_cuda_graphs (int): Capture at most this many input shapes; other
+            shapes run without a graph (each graph keeps its own buffers).
+            Defaults to 8.
 
     Note:
         If the engine is converted from onnx model. The input_names and
@@ -84,7 +95,9 @@ class TRTWrapper(BaseWrapper):
     def __init__(self,
                  engine: Union[str, trt.ICudaEngine],
                  output_names: Optional[Sequence[str]] = None,
-                 device_id: int = 0):
+                 device_id: int = 0,
+                 cuda_graph: bool = False,
+                 max_cuda_graphs: int = 8):
         super().__init__(output_names)
         load_tensorrt_plugin()
         self.engine = engine
@@ -106,6 +119,12 @@ class TRTWrapper(BaseWrapper):
             self.context.temporary_allocator = self.allocator
 
         self.__load_io_names()
+        # CUDA graphs need the name-based tensor API (enqueueV3)
+        self._cuda_graph = cuda_graph and self._use_tensor_api
+        self._max_cuda_graphs = max_cuda_graphs
+        # input names, shapes and dtypes -> captured graph, or None when the
+        # shape is not captured (failure or too many shapes)
+        self._graphs: Dict[tuple, Optional[_CudaGraph]] = {}
 
     def __load_io_names(self):
         """Load input/output names from engine."""
@@ -223,6 +242,18 @@ class TRTWrapper(BaseWrapper):
                 self.engine.get_tensor_dtype(input_name))
             input_tensor = input_tensor.to(dtype).contiguous()
             inputs[input_name] = input_tensor
+
+        if self._cuda_graph:
+            key = tuple((name, tuple(t.shape), t.dtype, t.device)
+                        for name, t in inputs.items())
+            if key not in self._graphs:
+                self._graphs[key] = self.__capture(inputs) if len(
+                    self._graphs) < self._max_cuda_graphs else None
+            graph = self._graphs[key]
+            if graph is not None:
+                return self.__trt_execute(graph=graph, inputs=inputs)
+
+        for input_name, input_tensor in inputs.items():
             self.context.set_input_shape(input_name, tuple(input_tensor.shape))
             self.context.set_tensor_address(input_name,
                                             input_tensor.data_ptr())
@@ -244,17 +275,96 @@ class TRTWrapper(BaseWrapper):
 
         return outputs
 
+    def __capture(self, inputs: Dict[str,
+                                     torch.Tensor]) -> Optional['_CudaGraph']:
+        """Capture the engine for the shapes of ``inputs`` as a CUDA graph.
+
+        Returns None when it cannot be captured; the shape then runs without a
+        graph.
+        """
+        logger = get_root_logger()
+        shapes = {name: tuple(t.shape) for name, t in inputs.items()}
+        try:
+            static_inputs = {name: t.clone() for name, t in inputs.items()}
+            for name, tensor in static_inputs.items():
+                self.context.set_input_shape(name, tuple(tensor.shape))
+                self.context.set_tensor_address(name, tensor.data_ptr())
+            static_outputs = {}
+            for name in self._output_names:
+                shape = tuple(self.context.get_tensor_shape(name))
+                if any(dim < 0 for dim in shape) or \
+                        self.engine.get_tensor_location(name) != \
+                        trt.TensorLocation.DEVICE:
+                    logger.warning(
+                        f'TensorRT output {name} has a data-dependent shape '
+                        f'or is on the host: no CUDA graph for {shapes}.')
+                    return None
+                output = torch.empty(
+                    size=shape,
+                    dtype=torch_dtype_from_trt(
+                        self.engine.get_tensor_dtype(name)),
+                    device=static_inputs[next(iter(static_inputs))].device)
+                static_outputs[name] = output
+                self.context.set_tensor_address(name, output.data_ptr())
+            # enqueueV3 must run once after a shape change before capture
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                if not self.context.execute_async_v3(stream.cuda_stream):
+                    raise RuntimeError('enqueueV3 failed')
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                if not self.context.execute_async_v3(
+                        torch.cuda.current_stream().cuda_stream):
+                    raise RuntimeError('enqueueV3 failed during capture')
+        except Exception as e:  # noqa: E722 any capture failure falls back
+            logger.warning(f'Cannot capture the TensorRT engine as a CUDA '
+                           f'graph for {shapes} ({e}); running without.')
+            return None
+        logger.info(f'Captured the TensorRT engine as a CUDA graph for '
+                    f'{shapes}.')
+        return _CudaGraph(graph, static_inputs, static_outputs)
+
     @TimeCounter.count_time(Backend.TENSORRT.value)
-    def __trt_execute(self, bindings: Optional[Sequence[int]] = None):
+    def __trt_execute(
+        self,
+        bindings: Optional[Sequence[int]] = None,
+        graph: Optional['_CudaGraph'] = None,
+        inputs: Optional[Dict[str, torch.Tensor]] = None
+    ) -> Optional[Dict[str, torch.Tensor]]:
         """Run inference with TensorRT.
 
         Args:
             bindings (list[int] | None): A list of integer binding the
                 input/output for the binding-index API; None for the tensor
                 API, whose addresses are set on the context (enqueueV3).
+            graph (_CudaGraph | None): Replay this CUDA graph instead: copy
+                ``inputs`` into its buffers and return copies of its
+                outputs.
+            inputs (dict[str, Tensor] | None): The inputs of ``graph``.
         """
+        if graph is not None:
+            for name, tensor in inputs.items():
+                graph.inputs[name].copy_(tensor)
+            graph.graph.replay()
+            return {
+                name: graph.outputs[name].clone()
+                for name in self._output_names
+            }
         stream = torch.cuda.current_stream().cuda_stream
         if bindings is None:
             self.context.execute_async_v3(stream)
         else:
             self.context.execute_async_v2(bindings, stream)
+
+
+class _CudaGraph:
+    """A captured engine launch with the buffers it reads and writes."""
+
+    def __init__(self, graph: torch.cuda.CUDAGraph,
+                 inputs: Dict[str, torch.Tensor], outputs: Dict[str,
+                                                                torch.Tensor]):
+        self.graph = graph
+        self.inputs = inputs
+        self.outputs = outputs
