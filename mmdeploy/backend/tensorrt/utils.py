@@ -324,6 +324,12 @@ def _apply_onnx_precision(onnx_model: Union[str, onnx.ModelProto],
             weight_type='int8',
             symmetric_activation=True,
             symmetric_weight=True,
+            # Quantize the compute-heavy layers only. With every op type,
+            # the constants of decomposed LayerNorm (ConvNeXt, Swin, DeiT)
+            # are quantized too, which TensorRT 11 rejects ("Quantized
+            # constant ... is only allowed before DQ"), and the elementwise
+            # ops cost accuracy (EfficientNet-B0 top-1 18.6 instead of 34.2).
+            op_types_to_quantize=['Conv', 'ConvTranspose', 'MatMul', 'Gemm'],
             # TensorRT dequantizes INT8/FP8/INT4 only; onnxruntime writes
             # biases as INT32 with a DequantizeLinear, which the parser
             # rejects. TensorRT fuses the FP32 bias into the INT8 layer.
