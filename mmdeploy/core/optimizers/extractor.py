@@ -55,9 +55,11 @@ def create_extractor(model: onnx.ModelProto) -> onnx.utils.Extractor:
         onnx.utils.Extractor: Extractor for the onnx.
     """
     assert version.parse(onnx.__version__) >= version.parse('1.8.0')
-    # patch extractor
-    onnx.utils.Extractor._dfs_search_reachable_nodes = \
-        _dfs_search_reachable_nodes_fast
+    # patch extractor; newer onnx has its own index-based fast search, which
+    # keeps a set of node indices and must not be replaced.
+    if not hasattr(onnx.utils.Extractor, '_build_output_dict'):
+        onnx.utils.Extractor._dfs_search_reachable_nodes = \
+            _dfs_search_reachable_nodes_fast
 
     extractor = onnx.utils.Extractor(model)
     return extractor
