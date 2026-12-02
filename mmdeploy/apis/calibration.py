@@ -33,7 +33,7 @@ def create_calib_input_data(calib_file: str,
 
     from mmdeploy.core import patch_model
     from mmdeploy.utils import (IR, cfg_apply_marks, get_backend,
-                                get_ir_config, load_config)
+                                get_calib_config, get_ir_config, load_config)
     from .utils import create_calib_input_data as create_calib_input_data_impl
     with no_mp():
         if dataset_cfg is None:
@@ -78,4 +78,6 @@ def create_calib_input_data(calib_file: str,
             inference_func=model.forward,
             model_partition=apply_marks,
             context_info=dict(cfg=deploy_cfg),
-            device=device)
+            device=device,
+            num_samples=(get_calib_config(deploy_cfg)
+                         or dict()).get('num_samples', None))

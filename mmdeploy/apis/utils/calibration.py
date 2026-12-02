@@ -16,7 +16,8 @@ def create_calib_input_data(calib_file: str,
                             inference_func: Optional[Callable] = None,
                             model_partition: bool = False,
                             context_info: Dict = dict(),
-                            device: str = 'cpu') -> None:
+                            device: str = 'cpu',
+                            num_samples: Optional[int] = None) -> None:
     """Create calibration table.
 
     Examples:
@@ -42,6 +43,8 @@ def create_calib_input_data(calib_file: str,
         dataset_type (str): A string specifying dataset type, e.g.: 'test',
             'val', defaults to 'val'.
         device (str): Specifying the device to run on, defaults to 'cpu'.
+        num_samples (int | None): Store at most this many samples. Defaults
+            to None (the whole dataset).
     """
     import h5py
     import tqdm
@@ -56,7 +59,13 @@ def create_calib_input_data(calib_file: str,
             # create end2end group
             input_data_group = calib_data_group.create_group('end2end')
             input_group = input_data_group.create_group('input')
-        for data_id, input_data in enumerate(tqdm.tqdm(dataloader)):
+        total = len(dataloader)
+        if num_samples is not None:
+            total = min(total, int(num_samples))
+        for data_id, input_data in enumerate(
+                tqdm.tqdm(dataloader, total=total)):
+            if data_id >= total:
+                break
 
             if not model_partition:
                 # save end2end data

@@ -1,0 +1,386 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Reduced precision (FP16, INT8) for ONNX models.
+
+Shared by the ONNX Runtime backend (``precision='fp16'|'int8'`` in the backend
+config) and the TensorRT backend on TensorRT 10.x/11.x strongly typed networks,
+where the precision has to be in the ONNX model itself instead of in builder
+flags.
+"""
+import contextlib
+import os
+import os.path as osp
+import shutil
+import tempfile
+from typing import Dict, Iterable, List, Optional, Sequence, Union
+
+import numpy as np
+import onnx
+
+from mmdeploy.utils import get_root_logger
+
+# ONNX domains that hold standard operators. Nodes of any other domain are
+# MMDeploy/backend custom ops, which only have FP32 kernels.
+_STANDARD_DOMAINS = ('', 'ai.onnx')
+
+
+def _load(model: Union[str, onnx.ModelProto]) -> onnx.ModelProto:
+    if isinstance(model, str):
+        return onnx.load(model)
+    return model
+
+
+def name_unnamed_nodes(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Give every node a unique name, so nodes can be listed in block or
+    exclude lists."""
+    used = set(node.name for node in model.graph.node if node.name)
+    for idx, node in enumerate(model.graph.node):
+        if not node.name:
+            name = f'{node.op_type}_{idx}'
+            while name in used:
+                name = f'{name}_'
+            node.name = name
+            used.add(name)
+    return model
+
+
+def get_custom_op_nodes(model: onnx.ModelProto) -> List[str]:
+    """Names of the nodes whose op is not a standard ONNX op."""
+    return [
+        node.name for node in model.graph.node
+        if node.domain not in _STANDARD_DOMAINS
+    ]
+
+
+def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
+                         keep_io_types: bool = True,
+                         op_block_list: Optional[Sequence[str]] = None,
+                         node_block_list: Optional[Sequence[str]] = None,
+                         block_custom_ops: bool = True,
+                         min_positive_val: float = 1e-7,
+                         max_finite_val: float = 1e4,
+                         disable_shape_infer: bool = False,
+                         **kwargs) -> onnx.ModelProto:
+    """Convert an FP32 ONNX model to FP16 with onnxconverter-common.
+
+    Args:
+        model (str | onnx.ModelProto): The FP32 model or its path.
+        keep_io_types (bool): Keep the graph inputs and outputs in FP32 and
+            cast inside the graph. The Python wrappers and the SDK feed FP32.
+            Defaults to True.
+        op_block_list (Sequence[str] | None): Op types to keep in FP32.
+            ``None`` uses onnxconverter-common's default list.
+        node_block_list (Sequence[str] | None): Node names to keep in FP32.
+        block_custom_ops (bool): Keep custom ops (non-ONNX domains, e.g.
+            MMDeploy's ORT/TRT ops) in FP32; they have FP32 kernels only.
+            Defaults to True.
+        min_positive_val (float): Smaller positive weights are clipped to it.
+        max_finite_val (float): Larger weights are clipped to it.
+        disable_shape_infer (bool): Skip ONNX shape inference.
+
+    Returns:
+        onnx.ModelProto: The FP16 model.
+    """
+    from onnxconverter_common import float16
+
+    model = name_unnamed_nodes(_load(model))
+    node_block_list = list(node_block_list or [])
+    if block_custom_ops:
+        node_block_list += get_custom_op_nodes(model)
+    if op_block_list is None:
+        op_block_list = float16.DEFAULT_OP_BLOCK_LIST
+    return float16.convert_float_to_float16(
+        model,
+        min_positive_val=min_positive_val,
+        max_finite_val=max_finite_val,
+        keep_io_types=keep_io_types,
+        disable_shape_infer=disable_shape_infer,
+        op_block_list=list(op_block_list),
+        node_block_list=node_block_list or None)
+
+
+class HDF5CalibrationDataReader:
+    """Feed MMDeploy's calibration file (``calib_data.h5``, written by
+    ``mmdeploy.apis.create_calib_input_data``) to ONNX Runtime calibration.
+
+    Args:
+        calib_file (str): Path of the HDF5 calibration file.
+        input_names (Sequence[str]): Graph input names of the ONNX model.
+        model_type (str): Group of the calibration file, ``'end2end'`` for
+            a model without partition.
+        num_samples (int | None): Use at most this many samples.
+    """
+
+    def __init__(self,
+                 calib_file: str,
+                 input_names: Sequence[str],
+                 model_type: str = 'end2end',
+                 num_samples: Optional[int] = None):
+        import h5py
+        self._file = h5py.File(calib_file, mode='r')
+        calib_data = self._file['calib_data'][model_type]
+        groups = list(calib_data.keys())
+        # A model with one input stores it under the group 'input'.
+        if len(input_names) == 1 and input_names[0] not in calib_data:
+            assert len(groups) == 1, \
+                f'Cannot map {groups} to model input {input_names[0]}.'
+            self._groups = {input_names[0]: calib_data[groups[0]]}
+        else:
+            self._groups = {name: calib_data[name] for name in input_names}
+        length = min(len(g) for g in self._groups.values())
+        if num_samples is not None:
+            length = min(length, int(num_samples))
+        self.length = length
+        self._index = 0
+
+    def get_next(self) -> Optional[Dict[str, np.ndarray]]:
+        """Return the next sample, or None at the end."""
+        if self._index >= self.length:
+            return None
+        key = str(self._index)
+        self._index += 1
+        return {
+            name: group[key][...].astype(np.float32)
+            for name, group in self._groups.items()
+        }
+
+    def rewind(self):
+        """Restart from the first sample."""
+        self._index = 0
+
+    def close(self):
+        """Close the file."""
+        self._file.close()
+
+
+def _graph_input_names(model: onnx.ModelProto) -> List[str]:
+    initializers = set(init.name for init in model.graph.initializer)
+    return [i.name for i in model.graph.input if i.name not in initializers]
+
+
+_CALIB_METHODS = ('minmax', 'entropy', 'percentile', 'distribution')
+
+
+def _get_opset(model: onnx.ModelProto) -> int:
+    for opset in model.opset_import:
+        if opset.domain in _STANDARD_DOMAINS:
+            return opset.version
+    return 0
+
+
+def _ensure_opset(model: onnx.ModelProto, min_opset: int) -> onnx.ModelProto:
+    """Raise the default-domain opset to at least `min_opset`.
+
+    QuantizeLinear/DequantizeLinear need opset 10, and opset 13 for per-channel
+    scales (the `axis` attribute). MMDeploy exports opset 11 by default; onnx's
+    version converter upgrades the model.
+    """
+    opset = _get_opset(model)
+    if opset >= min_opset:
+        return model
+    try:
+        from onnx import version_converter
+        converted = version_converter.convert_version(model, min_opset)
+        # the converter drops custom-domain opset imports in some versions
+        domains = set(o.domain for o in converted.opset_import)
+        for o in model.opset_import:
+            if o.domain not in domains:
+                converted.opset_import.append(o)
+        get_root_logger().info(
+            f'Converted the model from opset {opset} to {min_opset} for '
+            'quantization.')
+        return converted
+    except Exception as e:
+        raise RuntimeError(
+            f'INT8 quantization needs opset >= {min_opset}, the model has '
+            f'opset {opset} and onnx could not convert it ({e}). Export with '
+            f'onnx_config=dict(opset_version={min_opset}).') from e
+
+
+def quantize_onnx_int8(model_path: str,
+                       output_path: str,
+                       quant_mode: str = 'static',
+                       calib_file: Optional[str] = None,
+                       model_type: str = 'end2end',
+                       num_samples: Optional[int] = None,
+                       calibrate_method: str = 'minmax',
+                       per_channel: bool = True,
+                       reduce_range: bool = False,
+                       activation_type: str = 'uint8',
+                       weight_type: str = 'int8',
+                       symmetric_activation: bool = False,
+                       symmetric_weight: bool = True,
+                       op_types_to_quantize: Optional[Iterable[str]] = None,
+                       nodes_to_exclude: Optional[Iterable[str]] = None,
+                       pre_process: bool = True,
+                       extra_options: Optional[Dict] = None,
+                       **kwargs) -> str:
+    """Quantize an FP32 ONNX model to INT8 with onnxruntime.quantization.
+
+    Args:
+        model_path (str): The FP32 model.
+        output_path (str): Where to write the INT8 model (may equal
+            ``model_path``).
+        quant_mode (str): ``'static'`` (QDQ format, activations calibrated
+            on ``calib_file``) or ``'dynamic'`` (INT8 weights, activations
+            quantized at run time; no calibration).
+        calib_file (str | None): MMDeploy calibration file, required for
+            static quantization.
+        model_type (str): Group in the calibration file.
+        num_samples (int | None): Calibrate on at most this many samples.
+        calibrate_method (str): 'minmax', 'entropy', 'percentile' or
+            'distribution'.
+        per_channel (bool): Per-channel weight scales.
+        reduce_range (bool): 7-bit weights; helps U8S8 on CPUs without VNNI.
+        activation_type (str): 'uint8' or 'int8' (static only).
+        weight_type (str): 'int8' or 'uint8'.
+        symmetric_activation (bool): Zero-point 0 for activations (TensorRT
+            needs it).
+        symmetric_weight (bool): Zero-point 0 for weights.
+        op_types_to_quantize (Iterable[str] | None): Op types to quantize.
+            ``None``: all supported ops (static) or MatMul/Gemm (dynamic).
+        nodes_to_exclude (Iterable[str] | None): Node names to keep in FP32.
+            Custom ops are never quantized.
+        pre_process (bool): Run ``quant_pre_process`` (shape inference and
+            graph optimization) first.
+        extra_options (dict | None): More options for onnxruntime.
+
+    Returns:
+        str: ``output_path``.
+    """
+    from onnxruntime.quantization import (CalibrationMethod, QuantFormat,
+                                          QuantType, quantize_dynamic,
+                                          quantize_static)
+    logger = get_root_logger()
+    quant_mode = quant_mode.lower()
+    assert quant_mode in ('static', 'dynamic'), \
+        f'quant_mode must be static or dynamic, got {quant_mode}'
+    qtypes = {'int8': QuantType.QInt8, 'uint8': QuantType.QUInt8}
+
+    tmp_dir = tempfile.mkdtemp(prefix='mmdeploy_quant_')
+    try:
+        model = name_unnamed_nodes(onnx.load(model_path))
+        custom_nodes = get_custom_op_nodes(model)
+        model = _ensure_opset(model, 13 if per_channel else 10)
+        src_path = osp.join(tmp_dir, 'named.onnx')
+        onnx.save(model, src_path)
+        if pre_process:
+            pre_path = osp.join(tmp_dir, 'pre.onnx')
+            from onnxruntime.quantization.shape_inference import \
+                quant_pre_process
+            try:
+                # Symbolic shape inference cannot handle custom ops.
+                quant_pre_process(
+                    src_path,
+                    pre_path,
+                    skip_symbolic_shape=len(custom_nodes) > 0)
+                src_path = pre_path
+            except Exception as e:
+                logger.warning(f'quant_pre_process failed ({e}); '
+                               'quantizing the model as exported.')
+        exclude = list(nodes_to_exclude or []) + custom_nodes
+        options = dict(extra_options or {})
+
+        if quant_mode == 'dynamic':
+            if op_types_to_quantize is None:
+                op_types_to_quantize = ['MatMul', 'Gemm']
+            quantize_dynamic(
+                src_path,
+                output_path,
+                op_types_to_quantize=list(op_types_to_quantize),
+                per_channel=per_channel,
+                reduce_range=reduce_range,
+                weight_type=qtypes[weight_type],
+                nodes_to_exclude=exclude,
+                extra_options=options)
+        else:
+            assert calib_file is not None and osp.exists(calib_file), \
+                'Static INT8 quantization needs a calibration file; set ' \
+                'calib_config=dict(create_calib=True, ...) in the deploy ' \
+                'config.'
+            method = calibrate_method.lower()
+            assert method in _CALIB_METHODS, \
+                f'calibrate_method must be one of {_CALIB_METHODS}'
+            method = {
+                'minmax': CalibrationMethod.MinMax,
+                'entropy': CalibrationMethod.Entropy,
+                'percentile': CalibrationMethod.Percentile,
+                'distribution': CalibrationMethod.Distribution
+            }[method]
+            options.setdefault('ActivationSymmetric', symmetric_activation)
+            options.setdefault('WeightSymmetric', symmetric_weight)
+            if method != CalibrationMethod.MinMax and (num_samples is None or
+                                                       int(num_samples) > 32):
+                logger.warning(
+                    f'{calibrate_method} calibration keeps the activations '
+                    'of every sample in host memory (ResNet-50 at 224x224: '
+                    '~5 GB for 32 samples); consider num_samples <= 32.')
+            reader = HDF5CalibrationDataReader(
+                calib_file,
+                _graph_input_names(onnx.load(src_path)),
+                model_type=model_type,
+                num_samples=num_samples)
+            logger.info(f'Calibrating on {reader.length} samples '
+                        f'({calibrate_method}).')
+            try:
+                with _calibration_with_custom_ops():
+                    quantize_static(
+                        src_path,
+                        output_path,
+                        reader,
+                        quant_format=QuantFormat.QDQ,
+                        op_types_to_quantize=None
+                        if op_types_to_quantize is None else
+                        list(op_types_to_quantize),
+                        per_channel=per_channel,
+                        reduce_range=reduce_range,
+                        activation_type=qtypes[activation_type],
+                        weight_type=qtypes[weight_type],
+                        nodes_to_exclude=exclude,
+                        calibrate_method=method,
+                        extra_options=options)
+            finally:
+                reader.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return output_path
+
+
+def get_custom_ops_library() -> Optional[str]:
+    """Path of MMDeploy's ONNX Runtime custom ops, if built."""
+    from mmdeploy.backend.onnxruntime.init_plugins import get_ops_path
+    path = get_ops_path()
+    return path if path and os.path.exists(path) else None
+
+
+@contextlib.contextmanager
+def _calibration_with_custom_ops():
+    """Register MMDeploy's ORT custom ops in the calibration sessions.
+
+    onnxruntime.quantization builds its calibration session with fresh
+    SessionOptions; models with custom ops (NMS, RoIAlign, ...) would not load
+    without the library.
+    """
+    from onnxruntime.quantization import calibrate
+    lib = get_custom_ops_library()
+    origin = calibrate.CalibraterBase.create_inference_session
+    if lib is None:
+        yield
+        return
+
+    def create_inference_session(self):
+        import onnxruntime
+        sess_options = onnxruntime.SessionOptions()
+        sess_options.graph_optimization_level = \
+            onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        sess_options.register_custom_ops_library(lib)
+        self.infer_session = onnxruntime.InferenceSession(
+            self.augmented_model_path,
+            sess_options=sess_options,
+            providers=self.execution_providers)
+
+    calibrate.CalibraterBase.create_inference_session = \
+        create_inference_session
+    try:
+        yield
+    finally:
+        calibrate.CalibraterBase.create_inference_session = origin

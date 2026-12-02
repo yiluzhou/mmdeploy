@@ -144,10 +144,31 @@ class ONNXRuntimeManager(BaseBackendManager):
         precision = backend_cfg.get('precision', 'fp32')
         if precision == 'fp16':
             import onnx
-            from onnxconverter_common import float16
 
+            from ..onnx_precision import convert_onnx_to_fp16
             common_cfg = get_common_config(deploy_cfg)
-            model = onnx.load(ir_files[0])
-            model_fp16 = float16.convert_float_to_float16(model, **common_cfg)
-            onnx.save(model_fp16, ir_files[0])
+            for ir_file in ir_files:
+                model_fp16 = convert_onnx_to_fp16(ir_file, **common_cfg)
+                onnx.save(model_fp16, ir_file)
+        elif precision == 'int8':
+            from mmdeploy.utils import get_calib_filename
+            from ..onnx_precision import quantize_onnx_int8
+            quant_cfg = dict(backend_cfg.get('quant_config', dict()))
+            calib_file = None
+            calib_filename = get_calib_filename(deploy_cfg)
+            if calib_filename is not None:
+                calib_file = osp.join(work_dir, calib_filename)
+            model_types = ['end2end'] if len(ir_files) == 1 else [
+                osp.splitext(osp.basename(f))[0] for f in ir_files
+            ]
+            for ir_file, model_type in zip(ir_files, model_types):
+                quantize_onnx_int8(
+                    ir_file,
+                    ir_file,
+                    calib_file=calib_file,
+                    model_type=model_type,
+                    **quant_cfg)
+        elif precision != 'fp32':
+            raise ValueError(f'Unsupported precision {precision} for '
+                             'onnxruntime, expect fp32, fp16 or int8.')
         return ir_files

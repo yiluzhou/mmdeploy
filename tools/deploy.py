@@ -15,9 +15,10 @@ from mmdeploy.apis import (create_calib_input_data, extract_model,
 from mmdeploy.apis.core import PIPELINE_MANAGER
 from mmdeploy.apis.utils import to_backend
 from mmdeploy.backend.sdk.export_info import export2SDK
-from mmdeploy.utils import (IR, Backend, get_backend, get_calib_filename,
-                            get_ir_config, get_partition_config,
-                            get_root_logger, load_config, target_wrapper)
+from mmdeploy.utils import (IR, Backend, get_backend, get_calib_config,
+                            get_calib_filename, get_ir_config,
+                            get_partition_config, get_root_logger, load_config,
+                            target_wrapper)
 
 
 def parse_args():
@@ -191,7 +192,8 @@ def main():
             model_cfg_path,
             checkpoint_path,
             dataset_cfg=args.calib_dataset_cfg,
-            dataset_type='val',
+            dataset_type=get_calib_config(deploy_cfg).get(
+                'dataset_type', 'val'),
             device=args.device)
 
     backend_files = ir_files
