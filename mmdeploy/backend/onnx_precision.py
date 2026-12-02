@@ -152,8 +152,59 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         op_block_list=list(op_block_list),
         node_block_list=node_block_list or None)
     model = _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
-    return _fix_output_consumers(model, set(op_block_list),
-                                 set(node_block_list))
+    model = _fix_output_consumers(model, set(op_block_list),
+                                  set(node_block_list))
+    return _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+
+
+def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
+                    node_block_list: set) -> onnx.ModelProto:
+    """Cast the FP32 outputs of blocked nodes to FP16 for converted nodes.
+
+    onnxconverter-common puts a ``Cast(to=FLOAT16)`` after each blocked node
+    (e.g. a custom op), and its cleanup then removes that Cast together with a
+    ``Cast(to=FLOAT)`` of the original model that follows it, so the next
+    converted node reads FP32 while its output is declared FP16. TensorRT's
+    strongly typed parser rejects that (RetinaNet: GatherTopk -> Cast ->
+    Reshape -> Mul). Insert the missing Cast for such nodes.
+    """
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.value_info) + list(model.graph.output)
+    }
+    FLOAT, FLOAT16 = onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16
+
+    def blocked(node):
+        return node.op_type in op_block_list or node.name in node_block_list
+
+    fp32_outputs = set(
+        out for node in model.graph.node if blocked(node)
+        for out in node.output if types.get(out) == FLOAT)
+    # inputs that stay FP32 in a converted model (Resize roi and scales)
+    fp32_inputs = {'Resize': (1, 2), 'Upsample': (1, )}
+    nodes, casts = [], {}
+    for node in model.graph.node:
+        if not blocked(node) and node.op_type != 'Cast' and any(
+                types.get(out) == FLOAT16 for out in node.output):
+            for idx, name in enumerate(node.input):
+                if name not in fp32_outputs or idx in fp32_inputs.get(
+                        node.op_type, ()):
+                    continue
+                if name not in casts:
+                    casts[name] = f'{name}_to_fp16'
+                    nodes.append(
+                        onnx.helper.make_node(
+                            'Cast', [name], [casts[name]],
+                            name=f'{name}_to_fp16_cast',
+                            to=FLOAT16))
+                    model.graph.value_info.append(
+                        onnx.helper.make_tensor_value_info(
+                            casts[name], FLOAT16, None))
+                node.input[idx] = casts[name]
+        nodes.append(node)
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    return model
 
 
 def _fix_output_consumers(model: onnx.ModelProto, op_block_list: set,

@@ -306,3 +306,49 @@ def test_convert_onnx_to_fp16_output_read_inside(tmp_path):
     assert dets.dtype == np.float32 and out.dtype == np.float32
     np.testing.assert_allclose(dets, 2 * x, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(out, 3 * x, rtol=1e-3, atol=1e-3)
+
+
+def test_convert_onnx_to_fp16_custom_op_then_cast(tmp_path):
+    # RetinaNet on TensorRT: GatherTopk (custom, FP32) -> Cast(to=FLOAT) ->
+    # Reshape -> Mul. The converter drops its Cast(to=FLOAT16) together with
+    # the original Cast, and Reshape read FP32 while declared FP16.
+    nodes = [
+        helper.make_node('Relu', ['input'], ['relu']),
+        helper.make_node(
+            'MyOp', ['relu'], ['custom'], domain='mmdeploy', name='my_op'),
+        helper.make_node('Cast', ['custom'], ['cast'], to=TensorProto.FLOAT),
+        helper.make_node('Reshape', ['cast', 'shape'], ['reshape']),
+        helper.make_node('Mul', ['reshape', 'two'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'custom_cast',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, [6])],
+        initializer=[
+            numpy_helper.from_array(np.array([6], dtype=np.int64), 'shape'),
+            numpy_helper.from_array(np.array(2, dtype=np.float32), 'two')
+        ],
+        value_info=[
+            helper.make_tensor_value_info('custom', TensorProto.FLOAT, [2, 3])
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    path = str(tmp_path / 'custom_cast.onnx')
+    onnx.save(model, path)
+    model = onnx_precision.convert_onnx_to_fp16(path)
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.value_info) + list(model.graph.output)
+    }
+    producers = {o: n for n in model.graph.node for o in n.output}
+    reshape = [n for n in model.graph.node if n.op_type == 'Reshape'][0]
+    assert types[reshape.output[0]] == TensorProto.FLOAT16
+    src = producers[reshape.input[0]]
+    assert src.op_type == 'Cast' and src.attribute[0].i == TensorProto.FLOAT16
+    onnx.checker.check_model(model)
