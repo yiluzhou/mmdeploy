@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Install the dependencies of MMDeploy's CPU tests on the modernize-2026 stack.
+# Install MMEngine, MMCV, MMPretrain, MMDetection and MMPose for MMDeploy on
+# the modernize-2026 stack (Python 3.13+, NumPy 2, PyTorch 2.10+).
 #
 # Upstream MMEngine, MMCV, MMPretrain, MMDetection, MMPose and xtcocotools have
-# no releases for Python 3.13+, NumPy 2 and PyTorch 2.10+, so they are
-# installed from the forks' branches. PyTorch and torchvision must already be
-# installed. MMCV compiles only its CPU operators when CUDA is not visible.
+# no releases for this stack, so they are installed from the forks' branches.
+# PyTorch and torchvision must already be installed. MMCV compiles its CUDA
+# operators when FORCE_CUDA=1 or a GPU is visible (set TORCH_CUDA_ARCH_LIST
+# and MAX_JOBS), and only its CPU operators otherwise.
 #
-#   FORK=https://github.com/<user> BRANCH=modernize-2026 bash install_deps.sh
+#   [FORK=https://github.com/<user>] [BRANCH=modernize-2026] \
+#       bash tools/scripts/install_openmmlab.sh
 set -euxo pipefail
 FORK=${FORK:-https://github.com/yiluzhou}
 BRANCH=${BRANCH:-modernize-2026}

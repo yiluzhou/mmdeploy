@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 # MMEngine, MMCV and the codebases are installed from the forks' branches by
-# scripts/install_deps.sh (no released wheels support this stack). Hosted
+# tools/scripts/install_openmmlab.sh (no released wheels support this stack). Hosted
 # runners have no GPU: the tests run on the CPU with ONNX Runtime, and the
 # TensorRT tests are skipped.
 env:
@@ -47,7 +47,7 @@ jobs:
           python -m pip install -U pip
           pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} --index-url https://download.pytorch.org/whl/cpu
       - name: Install MMEngine, MMCV and the codebases
-        run: bash .github/workflows/scripts/install_deps.sh
+        run: bash tools/scripts/install_openmmlab.sh
       - name: Install ONNX and ONNX Runtime
         run: |
           pip install onnx==1.23.2 onnxruntime==${ORT_VERSION} onnxconverter-common==1.16.0 h5py
