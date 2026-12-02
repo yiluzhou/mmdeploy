@@ -298,3 +298,51 @@ def test_tensorrt_timing_cache(tmp_path):
         assert osp.getsize(cache) > 0
         outputs.append(TRTWrapper(prefix + '.engine')({'input': x})['output'])
     assert torch.equal(outputs[0], outputs[1])
+
+
+def test_onnxruntime_cuda_graph(tmp_path):
+    check_backend(Backend.ONNXRUNTIME, True)
+    import onnxruntime as ort
+    if not torch.cuda.is_available() or \
+            'CUDAExecutionProvider' not in ort.get_available_providers():
+        pytest.skip('The CUDA execution provider is not available.')
+    from mmdeploy.backend.onnxruntime import ORTWrapper
+
+    class ConvModel(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(3, 4, 3, padding=1)
+
+        def forward(self, x):
+            return self.conv(x).relu().flatten(1)
+
+    path = str(tmp_path / 'conv.onnx')
+    with torch.no_grad():
+        torch.onnx.export(
+            ConvModel().eval(),
+            torch.rand(1, 3, 8, 8),
+            path,
+            input_names=['input'],
+            output_names=['output'],
+            opset_version=11,
+            dynamic_axes={
+                'input': {
+                    0: 'batch'
+                },
+                'output': {
+                    0: 'batch'
+                }
+            },
+            dynamo=False)
+    plain = ORTWrapper(path, 'cuda:0')
+    graph = ORTWrapper(path, 'cuda:0', cuda_graph=True, max_cuda_graphs=2)
+    assert graph._cuda_graph
+    for batch in (1, 2, 1, 4, 2):
+        x = torch.rand(batch, 3, 8, 8, device='cuda')
+        expected = plain({'input': x})['output']
+        out = graph({'input': x})['output']
+        assert out.device.type == 'cpu' and torch.equal(expected, out)
+    # batch 1 and 2 have graph ids 0 and 1, batch 4 runs without (-1)
+    ids = {k[0][1][0]: v[0] for k, v in graph._graphs.items()}
+    assert ids == {1: 0, 2: 1, 4: -1}

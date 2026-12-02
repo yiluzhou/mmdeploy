@@ -32,10 +32,16 @@ class ONNXRuntimeManager(BaseBackendManager):
         """
 
         from .wrapper import ORTWrapper
+        cuda_graph = False
+        if deploy_cfg is not None:
+            from mmdeploy.utils import get_backend_config
+            cuda_graph = get_backend_config(deploy_cfg).get(
+                'cuda_graph', False)
         return ORTWrapper(
             onnx_file=backend_files[0],
             device=device,
-            output_names=output_names)
+            output_names=output_names,
+            cuda_graph=cuda_graph)
 
     @classmethod
     def is_available(cls, with_custom_ops: bool = False) -> bool:
