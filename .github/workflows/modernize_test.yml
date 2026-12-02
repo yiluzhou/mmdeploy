@@ -17,8 +17,6 @@ concurrency:
 # TensorRT tests are skipped.
 env:
   ORT_VERSION: 1.32.0
-  # SHA256 of microsoft.ml.onnxruntime.1.32.0.nupkg from api.nuget.org
-  ORT_SHA256: a9150bc2992cbbb6722070da9910e1ffa989a8bfc67bdd5bb8e745ca755641db
 
 jobs:
   build_cpu:
@@ -55,17 +53,9 @@ jobs:
           pip install onnx==1.23.2 onnxruntime==${ORT_VERSION} onnxconverter-common==1.16.0 h5py
           pip install -r requirements/tests.txt
       - name: Get the ONNX Runtime C/C++ package
-        # The official NuGet package, laid out like the onnxruntime-linux-x64
-        # release archive (include/ and lib/).
         run: |
-          ORT_DIR=$RUNNER_TEMP/onnxruntime-linux-x64-${ORT_VERSION}
-          wget -q -O $RUNNER_TEMP/ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg
-          echo "${ORT_SHA256}  $RUNNER_TEMP/ort.nupkg" | sha256sum -c -
-          unzip -q $RUNNER_TEMP/ort.nupkg -d $RUNNER_TEMP/ort-nupkg
-          mkdir -p $ORT_DIR/lib
-          cp -r $RUNNER_TEMP/ort-nupkg/build/native/include $ORT_DIR/
-          cp $RUNNER_TEMP/ort-nupkg/runtimes/linux-x64/native/*.so $ORT_DIR/lib/
-          (cd $ORT_DIR/lib && mv libonnxruntime.so libonnxruntime.so.${ORT_VERSION} && ln -s libonnxruntime.so.${ORT_VERSION} libonnxruntime.so.1 && ln -s libonnxruntime.so.1 libonnxruntime.so)
+          PREFIX=$RUNNER_TEMP/sdks bash tools/scripts/get_backend_sdks.sh ort-cpu
+          ORT_DIR=$RUNNER_TEMP/sdks/onnxruntime-linux-x64-${ORT_VERSION}
           echo "ONNXRUNTIME_DIR=$ORT_DIR" >> $GITHUB_ENV
           echo "LD_LIBRARY_PATH=$ORT_DIR/lib" >> $GITHUB_ENV
       - name: Build the ONNX Runtime custom ops
