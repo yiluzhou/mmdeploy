@@ -5,6 +5,6 @@ import pytest
 @pytest.fixture(autouse=True)
 def init_test():
     # init default scope
-    from mmocr.utils import register_all_modules
-
-    register_all_modules(True)
+    mmocr_utils = pytest.importorskip(
+        'mmocr.utils', reason='mmocr is not installed')
+    mmocr_utils.register_all_modules(True)
