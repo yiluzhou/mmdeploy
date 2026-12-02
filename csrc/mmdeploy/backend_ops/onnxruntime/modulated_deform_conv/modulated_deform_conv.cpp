@@ -21,7 +21,7 @@ void parallel_unroll_gemm(const float *A, const float *B, const float *V, const 
     }
     {
       int32_t remainder = K % 8;  // unroll
-      for (int32_t k = 0; k < K; k += 8) {
+      for (int32_t k = 0; k < K - remainder; k += 8) {
         for (int32_t n = 0; n < N; n++) {
           tmp[n] += A[m * K + k] * B[k * N + n];
           tmp[n] += A[m * K + k + 1] * B[k * N + N + n];
