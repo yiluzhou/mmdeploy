@@ -88,7 +88,7 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         node_block_list += get_custom_op_nodes(model)
     if op_block_list is None:
         op_block_list = float16.DEFAULT_OP_BLOCK_LIST
-    return float16.convert_float_to_float16(
+    model = float16.convert_float_to_float16(
         model,
         min_positive_val=min_positive_val,
         max_finite_val=max_finite_val,
@@ -96,6 +96,38 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         disable_shape_infer=disable_shape_infer,
         op_block_list=list(op_block_list),
         node_block_list=node_block_list or None)
+    return _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
+
+
+def _fix_cast_to_float(model: onnx.ModelProto, op_block_list: set,
+                       node_block_list: set) -> onnx.ModelProto:
+    """Make converted ``Cast(to=FLOAT)`` nodes cast to FLOAT16.
+
+    onnxconverter-common turns every FP32 value_info into FP16 but leaves the
+    ``to`` attribute of Cast nodes at FLOAT, so a Cast(to=FLOAT) that is not
+    blocked produces FP32 where the graph now declares (and its consumers
+    expect) FP16, and ONNX Runtime refuses to load the model ("Type
+    (tensor(float16)) of output arg ... does not match expected type"). Swin's
+    attention mask has such a Cast.
+    """
+    fp16_values = set()
+    fp32_values = set()
+    for value in list(model.graph.value_info) + list(model.graph.output):
+        elem_type = value.type.tensor_type.elem_type
+        if elem_type == onnx.TensorProto.FLOAT16:
+            fp16_values.add(value.name)
+        elif elem_type == onnx.TensorProto.FLOAT:
+            fp32_values.add(value.name)
+    for node in model.graph.node:
+        if node.op_type != 'Cast' or node.op_type in op_block_list or \
+                node.name in node_block_list:
+            continue
+        to = [a for a in node.attribute if a.name == 'to'][0]
+        out = node.output[0]
+        if to.i == onnx.TensorProto.FLOAT and (out in fp16_values
+                                               or out not in fp32_values):
+            to.i = onnx.TensorProto.FLOAT16
+    return model
 
 
 class HDF5CalibrationDataReader:

@@ -181,3 +181,32 @@ def test_pre_process_retries_without_symbolic_shape(tmp_path, monkeypatch):
     assert osp.exists(out)
     # the debug dump stays out of the caller's working directory
     assert os.listdir(cwd) == []
+
+
+def test_convert_onnx_to_fp16_cast_to_float(tmp_path):
+    # Swin's attention mask has Cast(to=FLOAT) on a float path; after the
+    # conversion it must produce FP16 like the value_info says.
+    nodes = [
+        helper.make_node('Mul', ['input', 'two'], ['mul']),
+        helper.make_node('Cast', ['mul'], ['cast'], to=TensorProto.FLOAT),
+        helper.make_node('Add', ['cast', 'input'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'cast',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, [2, 3])],
+        initializer=[
+            numpy_helper.from_array(np.array(2, dtype=np.float32), 'two')
+        ])
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid('', 13)])
+    model.ir_version = 8
+    path = str(tmp_path / 'cast.onnx')
+    onnx.save(model, path)
+    fp16_path = str(tmp_path / 'cast_fp16.onnx')
+    onnx.save(onnx_precision.convert_onnx_to_fp16(path), fp16_path)
+    x = np.random.default_rng(5).random((2, 3), dtype=np.float32)
+    sess = ort.InferenceSession(fp16_path, providers=['CPUExecutionProvider'])
+    out = sess.run(None, {'input': x})[0]
+    np.testing.assert_allclose(out, 3 * x, rtol=1e-3, atol=1e-3)
