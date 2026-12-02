@@ -1,4 +1,4 @@
-# MMDeploy (modernize-2026 branch) for the CPU only: Python 3.13, CPU
+# MMDeploy (optimize-2026 branch) for the CPU only: Python 3.13, CPU
 # PyTorch, MMCV with CPU operators, MMPretrain, MMDetection, MMPose, ONNX
 # Runtime 1.32 with MMDeploy's custom operators, and the SDK (C++ and Python)
 # for the cpu device. No GPU or NVIDIA driver is needed.
@@ -6,14 +6,17 @@
 #   docker build -t mmdeploy:cpu docker/CPU/
 #   docker run -it mmdeploy:cpu
 #
-# Everything is built from the branches on GitHub (FORK, BRANCH), not from
-# the local files; rebuild with --no-cache to pick up new commits.
+# Everything is built from the branches on GitHub (FORK, BRANCH,
+# MMDEPLOY_BRANCH), not from the local files; rebuild with --no-cache to pick
+# up new commits.
 ARG PYTHON="3.13"
 FROM python:${PYTHON}-bookworm
 
 ARG FORK=https://github.com/yiluzhou
+# MMEngine, MMCV and the codebases come from BRANCH (MMDetection and
+# xtcocotools have no optimize-2026 branch), MMDeploy from MMDEPLOY_BRANCH.
 ARG BRANCH=modernize-2026
-ARG MMDEPLOY_BRANCH=${BRANCH}
+ARG MMDEPLOY_BRANCH=optimize-2026
 ARG PYTORCH=2.15.0
 ARG TORCHVISION=0.29.2
 ARG MAX_JOBS=8

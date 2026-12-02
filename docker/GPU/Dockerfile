@@ -1,4 +1,4 @@
-# MMDeploy (modernize-2026 branch) for NVIDIA GPUs: Python, PyTorch, MMCV
+# MMDeploy (optimize-2026 branch) for NVIDIA GPUs: Python, PyTorch, MMCV
 # with CUDA operators, MMPretrain, MMDetection, MMPose, ONNX Runtime 1.32
 # (CPU and CUDA) and TensorRT 11.5, the custom operators of both backends and
 # the SDK (C++ and Python) for the cpu and cuda devices.
@@ -6,15 +6,18 @@
 #   docker build -t mmdeploy:gpu --build-arg TORCH_CUDA_ARCH_LIST=8.6 docker/GPU/
 #   docker run --gpus all -it mmdeploy:gpu
 #
-# Everything is built from the branches on GitHub (FORK, BRANCH), not from
-# the local files; rebuild with --no-cache to pick up new commits.
+# Everything is built from the branches on GitHub (FORK, BRANCH,
+# MMDEPLOY_BRANCH), not from the local files; rebuild with --no-cache to pick
+# up new commits.
 ARG PYTORCH="2.15.0"
 ARG CUDA="13.4"
 FROM pytorch/pytorch:${PYTORCH}-cuda${CUDA}-cudnn9-devel
 
 ARG FORK=https://github.com/yiluzhou
+# MMEngine, MMCV and the codebases come from BRANCH (MMDetection and
+# xtcocotools have no optimize-2026 branch), MMDeploy from MMDEPLOY_BRANCH.
 ARG BRANCH=modernize-2026
-ARG MMDEPLOY_BRANCH=${BRANCH}
+ARG MMDEPLOY_BRANCH=optimize-2026
 # GPUs to compile MMCV, the TensorRT operators and ppl.cv for. One value (your
 # GPU's compute capability) builds much faster.
 ARG TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 8.9 9.0 10.0 12.0+PTX"
