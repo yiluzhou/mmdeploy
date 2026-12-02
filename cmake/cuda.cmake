@@ -67,7 +67,20 @@ enable_language(CUDA)
 
 # set virtual compute architecture and real ones
 set(_NVCC_FLAGS)
-if (NOT CMAKE_CUDA_ARCHITECTURES)
+if (CMAKE_CUDA_ARCHITECTURES)
+    # CMP0104 is OLD above, so CMAKE_CUDA_ARCHITECTURES does not reach the
+    # targets by itself: turn the list (e.g. "86" or "80;86") into flags.
+    foreach (_arch ${CMAKE_CUDA_ARCHITECTURES})
+        string(REGEX REPLACE "-(real|virtual)$" "" _arch ${_arch})
+        set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_${_arch},code=sm_${_arch}")
+    endforeach ()
+elseif (CUDA_VERSION_MAJOR VERSION_GREATER_EQUAL "13")
+    # CUDA 13 dropped compute capabilities below 7.5.
+    foreach (_arch 75 80 86 89 90 100 120)
+        set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_${_arch},code=sm_${_arch}")
+    endforeach ()
+    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_120,code=compute_120")
+else ()
     set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_52,code=sm_52")
     set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_53,code=sm_53")
     if (CUDA_VERSION_MAJOR VERSION_GREATER_EQUAL "8")
@@ -100,7 +113,7 @@ set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DMMDEPLOY_USE_CUDA=1")
 
 if (NOT MSVC)
-    set(CMAKE_CUDA_STANDARD 14)
+    set(CMAKE_CUDA_STANDARD 17)
 endif ()
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${_NVCC_FLAGS}")
 
