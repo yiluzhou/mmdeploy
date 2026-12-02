@@ -150,6 +150,10 @@ int ModulatedDeformableConvPluginDynamic::enqueue(const nvinfer1::PluginTensorDe
                                                   const void *const *inputs, void *const *outputs,
                                                   void *workSpace,
                                                   cudaStream_t stream) TRT_NOEXCEPT {
+  if (m_cublas_handle == nullptr ||
+      cublasSetStream(m_cublas_handle, stream) != CUBLAS_STATUS_SUCCESS) {
+    return 1;
+  }
   int batch = inputDesc[0].dims.d[0];
   int channels = inputDesc[0].dims.d[1];
   int height = inputDesc[0].dims.d[2];
@@ -223,10 +227,13 @@ void ModulatedDeformableConvPluginDynamic::serialize(void *buffer) const TRT_NOE
 void ModulatedDeformableConvPluginDynamic::attachToContext(
     cudnnContext *cudnnContext, cublasContext *cublasContext,
     nvinfer1::IGpuAllocator *gpuAllocator) TRT_NOEXCEPT {
-  m_cublas_handle = cublasContext;
+  m_cublas_handle = m_owned_cublas.get(cublasContext);
 }
 
-void ModulatedDeformableConvPluginDynamic::detachFromContext() TRT_NOEXCEPT {}
+void ModulatedDeformableConvPluginDynamic::detachFromContext() TRT_NOEXCEPT {
+  m_cublas_handle = nullptr;
+  m_owned_cublas.release();
+}
 
 ////////////////////// creator /////////////////////////////
 

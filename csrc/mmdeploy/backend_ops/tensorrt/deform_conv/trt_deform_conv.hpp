@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "trt_plugin_base.hpp"
+#include "trt_plugin_handles.hpp"
 
 namespace mmdeploy {
 class DeformableConvPluginDynamic : public TRTPluginBase {
@@ -60,7 +61,8 @@ class DeformableConvPluginDynamic : public TRTPluginBase {
   int mDeformableGroup;
   int mGroup;
 
-  cublasHandle_t m_cublas_handle;
+  cublasHandle_t m_cublas_handle{};
+  PluginCublasHandle m_owned_cublas;
 };
 
 class DeformableConvPluginDynamicCreator : public TRTPluginCreatorBase {

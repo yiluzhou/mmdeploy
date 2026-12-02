@@ -59,8 +59,8 @@ bool ScaledDotProductAttentionTRT::supportsFormatCombination(
 void ScaledDotProductAttentionTRT::attachToContext(cudnnContext *cudnnContext,
                                                    cublasContext *cublasContext,
                                                    IGpuAllocator *gpuAllocator) TRT_NOEXCEPT {
-  _cublas_handle = cublasContext;
-  _cudnn_handle = cudnnContext;
+  _cublas_handle = _owned_cublas.get(cublasContext);
+  _cudnn_handle = _owned_cudnn.get(cudnnContext);
   cudnnCreateTensorDescriptor(&_x_desc);
   cudnnCreateTensorDescriptor(&_y_desc);
   cudnnCreateTensorDescriptor(&_mask_desc);
@@ -71,6 +71,10 @@ void ScaledDotProductAttentionTRT::detachFromContext() TRT_NOEXCEPT {
   cudnnDestroyTensorDescriptor(_y_desc);
   cudnnDestroyTensorDescriptor(_x_desc);
   cudnnDestroyTensorDescriptor(_mask_desc);
+  _cublas_handle = nullptr;
+  _cudnn_handle = nullptr;
+  _owned_cublas.release();
+  _owned_cudnn.release();
 }
 
 void ScaledDotProductAttentionTRT::configurePlugin(const nvinfer1::DynamicPluginTensorDesc *in,

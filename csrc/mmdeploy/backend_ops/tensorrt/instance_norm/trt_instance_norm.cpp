@@ -144,7 +144,7 @@ nvinfer1::DataType TRTInstanceNormalization::getOutputDataType(int index,
 void TRTInstanceNormalization::attachToContext(cudnnContext* cudnnContext,
                                                cublasContext* cublasContext,
                                                IGpuAllocator* gpuAllocator) TRT_NOEXCEPT {
-  _cudnn_handle = cudnnContext;
+  _cudnn_handle = _owned_cudnn.get(cudnnContext);
   cudnnCreateTensorDescriptor(&_b_desc);
   cudnnCreateTensorDescriptor(&_x_desc);
   cudnnCreateTensorDescriptor(&_y_desc);
@@ -164,6 +164,8 @@ void TRTInstanceNormalization::detachFromContext() TRT_NOEXCEPT {
     cudnnDestroyTensorDescriptor(_b_desc);
     _b_desc = nullptr;
   }
+  _cudnn_handle = nullptr;
+  _owned_cudnn.release();
 }
 
 void TRTInstanceNormalization::configurePlugin(const nvinfer1::DynamicPluginTensorDesc* in,

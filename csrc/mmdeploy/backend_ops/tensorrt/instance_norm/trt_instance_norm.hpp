@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "trt_plugin_base.hpp"
+#include "trt_plugin_handles.hpp"
 
 typedef unsigned short half_type;
 
@@ -69,6 +70,7 @@ class TRTInstanceNormalization final : public TRTPluginBase {
  private:
   float mEpsilon{};
   cudnnHandle_t _cudnn_handle{};
+  PluginCudnnHandle _owned_cudnn;
   cudnnTensorDescriptor_t _x_desc{}, _y_desc{}, _b_desc{};
   std::string mPluginNamespace{};
 };

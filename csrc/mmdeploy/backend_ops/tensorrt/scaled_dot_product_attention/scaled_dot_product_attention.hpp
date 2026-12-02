@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "trt_plugin_base.hpp"
+#include "trt_plugin_handles.hpp"
 
 namespace mmdeploy {
 class ScaledDotProductAttentionTRT : public TRTPluginBase {
@@ -52,6 +53,8 @@ class ScaledDotProductAttentionTRT : public TRTPluginBase {
   int mask_dim;
   cublasHandle_t _cublas_handle{};
   cudnnHandle_t _cudnn_handle{};
+  PluginCublasHandle _owned_cublas;
+  PluginCudnnHandle _owned_cudnn;
   cudnnTensorDescriptor_t _x_desc{}, _y_desc{}, _mask_desc{};
 };
 
