@@ -212,6 +212,70 @@ def test_convert_onnx_to_fp16_cast_to_float(tmp_path):
     np.testing.assert_allclose(out, 3 * x, rtol=1e-3, atol=1e-3)
 
 
+def _layer_norm_model(tmp_path):
+    """LayerNorm as exported below opset 17: x - mean(x), divided by
+    sqrt(mean((x - mean(x)) ** 2) + eps)."""
+    nodes = [
+        helper.make_node('ReduceMean', ['input'], ['mean'], axes=[-1]),
+        helper.make_node('Sub', ['input', 'mean'], ['centered']),
+        helper.make_node('Pow', ['centered', 'two'], ['square']),
+        helper.make_node('ReduceMean', ['square'], ['var'], axes=[-1]),
+        helper.make_node('Add', ['var', 'eps'], ['var_eps']),
+        helper.make_node('Sqrt', ['var_eps'], ['std']),
+        helper.make_node('Div', ['centered', 'std'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'layer_norm',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [2, 8])],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, [2, 8])],
+        initializer=[
+            numpy_helper.from_array(np.array(2, dtype=np.float32), 'two'),
+            numpy_helper.from_array(np.array(1e-6, dtype=np.float32), 'eps')
+        ])
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid('', 13)])
+    model.ir_version = 8
+    path = str(tmp_path / 'layer_norm.onnx')
+    onnx.save(model, path)
+    return path
+
+
+@pytest.mark.parametrize('keep_variance_fp32', [True, False])
+def test_convert_onnx_to_fp16_keeps_variance_fp32(tmp_path,
+                                                  keep_variance_fp32):
+    # (x - mean) ** 2 of ConvNeXt activations exceeds the FP16 range
+    path = _layer_norm_model(tmp_path)
+    model = onnx_precision.convert_onnx_to_fp16(
+        path, keep_variance_fp32=keep_variance_fp32)
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.value_info) + list(model.graph.output)
+    }
+    expected = TensorProto.FLOAT if keep_variance_fp32 else \
+        TensorProto.FLOAT16
+    # the converter renames the outputs of blocked nodes, so check by node
+    nodes = [n for n in model.graph.node if n.op_type != 'Cast']
+    by_op = [(n.op_type, types[n.output[0]]) for n in nodes]
+    assert by_op[2:6] == [('Pow', expected), ('ReduceMean', expected),
+                          ('Add', expected), ('Sqrt', expected)]
+    # the rest is still converted
+    assert by_op[1] == ('Sub', TensorProto.FLOAT16)
+    fp16_path = str(tmp_path / 'layer_norm_fp16.onnx')
+    onnx.save(model, fp16_path)
+    x = np.random.default_rng(6).random((2, 8), dtype=np.float32) * 1000
+    out = _run_named(fp16_path, {'input': x})
+    ref = (x - x.mean(
+        -1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6)
+    if keep_variance_fp32:
+        np.testing.assert_allclose(out, ref, rtol=1e-2, atol=1e-2)
+
+
+def _run_named(path, feeds):
+    sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
+    return sess.run(None, feeds)[0]
+
+
 def test_convert_onnx_to_fp16_output_read_inside(tmp_path):
     # Mask R-CNN's mask head reads the `dets` output again
     nodes = [

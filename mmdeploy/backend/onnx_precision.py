@@ -51,11 +51,61 @@ def get_custom_op_nodes(model: onnx.ModelProto) -> List[str]:
     ]
 
 
+def _constant_value(model: onnx.ModelProto, name: str) -> Optional[np.ndarray]:
+    """The value of an initializer or a Constant node output, else None."""
+    from onnx import numpy_helper
+    for init in model.graph.initializer:
+        if init.name == name:
+            return numpy_helper.to_array(init)
+    for node in model.graph.node:
+        if node.op_type == 'Constant' and node.output[0] == name:
+            for attr in node.attribute:
+                if attr.name == 'value':
+                    return numpy_helper.to_array(attr.t)
+    return None
+
+
+def get_variance_nodes(model: onnx.ModelProto) -> List[str]:
+    """Names of the nodes that compute a variance in decomposed normalization.
+
+    Below opset 17, LayerNorm (and the LayerNorm2d of ConvNeXt) is exported as
+    ``ReduceMean``, ``Sub``, ``Pow(x, 2)``, ``ReduceMean``, ``Add(eps)``,
+    ``Sqrt`` and ``Div``. The square and its mean can exceed the FP16 range
+    (65504) even when the activations themselves fit: ConvNeXt-T reaches 2e6
+    before its last downsampling layer, which gives inf/NaN on TensorRT FP16.
+    This returns the ``Pow`` -> ``ReduceMean`` [-> ``Add`` [-> ``Sqrt``]]
+    chains so they can stay in FP32.
+    """
+    consumers: Dict[str, list] = {}
+    for node in model.graph.node:
+        for name in node.input:
+            consumers.setdefault(name, []).append(node)
+    names = []
+    for node in model.graph.node:
+        if node.op_type != 'Pow' or len(node.input) < 2:
+            continue
+        exponent = _constant_value(model, node.input[1])
+        if exponent is None or exponent.size != 1 or float(
+                exponent.reshape(-1)[0]) != 2.0:
+            continue
+        chain, cur = [node], node
+        for op_type in ('ReduceMean', 'Add', 'Sqrt'):
+            nxt = consumers.get(cur.output[0], [])
+            if len(nxt) != 1 or nxt[0].op_type != op_type:
+                break
+            cur = nxt[0]
+            chain.append(cur)
+        if len(chain) >= 2:
+            names += [n.name for n in chain]
+    return names
+
+
 def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
                          keep_io_types: bool = True,
                          op_block_list: Optional[Sequence[str]] = None,
                          node_block_list: Optional[Sequence[str]] = None,
                          block_custom_ops: bool = True,
+                         keep_variance_fp32: bool = True,
                          min_positive_val: float = 1e-7,
                          max_finite_val: float = 1e4,
                          disable_shape_infer: bool = False,
@@ -73,6 +123,9 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         block_custom_ops (bool): Keep custom ops (non-ONNX domains, e.g.
             MMDeploy's ORT/TRT ops) in FP32; they have FP32 kernels only.
             Defaults to True.
+        keep_variance_fp32 (bool): Keep the variance of decomposed
+            normalization layers (see :func:`get_variance_nodes`) in FP32,
+            where it cannot overflow. Defaults to True.
         min_positive_val (float): Smaller positive weights are clipped to it.
         max_finite_val (float): Larger weights are clipped to it.
         disable_shape_infer (bool): Skip ONNX shape inference.
@@ -86,6 +139,8 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
     node_block_list = list(node_block_list or [])
     if block_custom_ops:
         node_block_list += get_custom_op_nodes(model)
+    if keep_variance_fp32:
+        node_block_list += get_variance_nodes(model)
     if op_block_list is None:
         op_block_list = float16.DEFAULT_OP_BLOCK_LIST
     model = float16.convert_float_to_float16(
