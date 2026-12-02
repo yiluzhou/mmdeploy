@@ -99,6 +99,13 @@ builds on an RTX 3090 with TensorRT 11.5, FP16:
   4.5 times longer and the engines were not faster.
 - Running TensorRT on a separate CUDA stream: no faster than the current
   stream.
+- ONNX Runtime CPU session options (5, 10 or 20 intra-op threads, the
+  parallel execution mode, no thread spinning, memory pattern or arena off):
+  none was faster for every model. 20 threads made ResNet-50 13 % faster and
+  Swin-T 29 % slower; 5 threads made MobileNetV3-L 22 % faster and RTMDet-s
+  12 % slower; turning spinning off made all models slower. ONNX Runtime's
+  default (one thread per physical core) stays. The outputs were the same with
+  every option.
 
 ## Which options to use
 
