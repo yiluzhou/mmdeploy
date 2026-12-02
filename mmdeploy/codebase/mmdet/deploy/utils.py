@@ -214,6 +214,9 @@ class TRTGatherTopk(torch.autograd.Function):
     @staticmethod
     def symbolic(g, x, inds):
         """symbolic of gather topk."""
+        # The plugin reads int32 indices. TensorRT 10+ keeps int64 tensors
+        # instead of narrowing them in the parser, so cast here.
+        inds = g.op('Cast', inds, to_i=torch.onnx.TensorProtoDataType.INT32)
         out = g.op('mmdeploy::GatherTopk', x, inds, outputs=1)
 
         return out
