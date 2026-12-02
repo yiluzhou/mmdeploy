@@ -65,15 +65,26 @@ def scaled_dot_product_attention__default(query,
                                           dropout_p=0.,
                                           scale=None,
                                           is_causal=False):
-    """Rewrite to export to onnx on torch>=2.0.0."""
-    scale = scale or query.size(-1)**0.5
-    if is_causal and attn_mask is not None:
-        attn_mask = torch.ones(
-            query.size(-2), key.size(-2), dtype=torch.bool).tril(diagonal=0)
-    if attn_mask is not None and attn_mask.dtype == torch.bool:
-        attn_mask = attn_mask.masked_fill(not attn_mask, -float('inf'))
+    """Rewrite to export to onnx on torch>=2.0.0.
 
-    attn_weight = query @ key.transpose(-2, -1) / scale
+    Follows ``torch.nn.functional.scaled_dot_product_attention``: ``scale``
+    multiplies the scores, ``is_causal`` masks out future positions and a
+    boolean ``attn_mask`` marks the positions that take part in attention.
+    """
+    if is_causal:
+        # Same as ones(L, S).tril(), without Trilu (needs opset 14).
+        attn_mask = torch.arange(
+            query.size(-2), device=query.device)[:, None] >= torch.arange(
+                key.size(-2), device=query.device)[None, :]
+    if attn_mask is not None and attn_mask.dtype == torch.bool:
+        attn_mask = torch.zeros_like(
+            attn_mask, dtype=query.dtype).masked_fill(attn_mask.logical_not(),
+                                                      -float('inf'))
+
+    if scale is None:
+        attn_weight = query @ key.transpose(-2, -1) / query.size(-1)**0.5
+    else:
+        attn_weight = query @ key.transpose(-2, -1) * scale
     if attn_mask is not None:
         attn_weight += attn_mask
     attn_weight = torch.softmax(attn_weight, dim=-1)

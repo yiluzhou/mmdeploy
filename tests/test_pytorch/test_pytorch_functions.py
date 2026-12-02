@@ -493,6 +493,41 @@ def test_adaptive_avg_pool2d(output_size):
     assert torch.allclose(pytorch_output, rewrite_output[0])
 
 
+@backend_checker(Backend.ONNXRUNTIME)
+@pytest.mark.parametrize('mask_type,is_causal,scale', [(None, False, None),
+                                                       (None, False, 0.5),
+                                                       ('float', False, None),
+                                                       ('bool', False, None),
+                                                       (None, True, None)])
+def test_scaled_dot_product_attention__default(mask_type, is_causal, scale):
+    B, H, L, E = 2, 3, 5, 8
+    query = torch.rand(B, H, L, E)
+    key = torch.rand(B, H, L, E)
+    value = torch.rand(B, H, L, E)
+    model_inputs = {'query': query, 'key': key, 'value': value}
+    if mask_type == 'float':
+        model_inputs['attn_mask'] = torch.rand(B, H, L, L)
+    elif mask_type == 'bool':
+        attn_mask = torch.rand(B, H, L, L) > 0.3
+        attn_mask[..., 0] = True
+        model_inputs['attn_mask'] = attn_mask
+    model = WrapFunction(
+        F.scaled_dot_product_attention, is_causal=is_causal, scale=scale)
+    pytorch_output = model(**model_inputs)
+    deploy_cfg_ort = Config(
+        dict(
+            onnx_config=dict(input_shape=None, input_names=list(model_inputs)),
+            backend_config=dict(type='onnxruntime'),
+            codebase_config=dict(type='mmdet', task='ObjectDetection')))
+    rewrite_output, _ = get_rewrite_outputs(
+        model,
+        model_inputs=model_inputs,
+        deploy_cfg=deploy_cfg_ort,
+        run_with_backend=True)
+    torch.testing.assert_close(
+        rewrite_output[0], pytorch_output, rtol=1e-5, atol=1e-5)
+
+
 @backend_checker(Backend.TENSORRT)
 def test_scaled_dot_product_attention():
     L = 10
@@ -501,7 +536,12 @@ def test_scaled_dot_product_attention():
     q = k = v = torch.rand(B, L, E)
     attn_mask = torch.rand(B, L, L)
 
-    from torch.nn.functional import _scaled_dot_product_attention
+    _scaled_dot_product_attention = getattr(torch.nn.functional,
+                                            '_scaled_dot_product_attention',
+                                            None)
+    if _scaled_dot_product_attention is None:
+        pytest.skip('torch.nn.functional._scaled_dot_product_attention '
+                    'was removed in torch 2.0')
     model = WrapFunction(_scaled_dot_product_attention)
     pytorch_output = model(q, k, v, attn_mask)
     deploy_cfg_ort = Config(
