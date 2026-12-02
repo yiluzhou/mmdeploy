@@ -20,11 +20,15 @@ jobs:
           pre-commit run --all-files
           git diff
       - name: Format c/cuda codes with clang-format
-        uses: DoozyX/clang-format-lint-action@v0.11
-        with:
-          source: csrc
-          extensions: h,c,cpp,hpp,cu,cuh
-          style: file
+        # clang-format 9, the version DoozyX/clang-format-lint-action@v0.11
+        # ran; the action's image no longer starts (no distutils).
+        run: |
+          python -m pip install clang-format==9.0.0
+          bad=0
+          for f in $(git ls-files csrc | grep -E '\.(h|c|cpp|hpp|cu|cuh)$'); do
+            clang-format --style=file "$f" | diff -u "$f" - || bad=1
+          done
+          exit $bad
       - name: Check index.rst
         run: |
           python .github/scripts/check_index_rst.py docs/en/index.rst
