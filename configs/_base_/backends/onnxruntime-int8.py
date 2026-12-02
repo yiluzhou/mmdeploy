@@ -22,7 +22,13 @@ backend_config = dict(
         weight_type='int8',
         symmetric_activation=False,
         symmetric_weight=True,
-        op_types_to_quantize=None,
+        # Quantize only the compute-heavy layers. Quantizing every op that
+        # onnxruntime can (None) costs accuracy where activations of
+        # elementwise ops have outliers (Imagenette top-1: ConvNeXt-T 71.9
+        # instead of 89.1, Swin-T 83.7 instead of 87.1), and a quantized
+        # Concat of boxes and scores in detector post-processing shares one
+        # scale and rounds every score to 0.
+        op_types_to_quantize=['Conv', 'ConvTranspose', 'MatMul', 'Gemm'],
         nodes_to_exclude=None,
         pre_process=True))
 
