@@ -4,6 +4,8 @@
 
 #include <onnxruntime_cxx_api.h>
 
+#include "ort_utils.h"
+
 namespace mmdeploy {
 
 struct MMCVModulatedDeformConvKernel {
@@ -12,7 +14,7 @@ struct MMCVModulatedDeformConvKernel {
   void Compute(OrtKernelContext *context);
 
  protected:
-  Ort::CustomOpApi ort_;
+  OrtCustomOpApi ort_;
   const OrtKernelInfo *info_;
   Ort::AllocatorWithDefaultOptions allocator_;
 

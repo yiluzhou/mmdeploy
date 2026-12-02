@@ -5,6 +5,8 @@
 #include <assert.h>
 #include <onnxruntime_cxx_api.h>
 
+#include "ort_utils.h"
+
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -17,7 +19,7 @@ struct NMSRotatedKernel {
   void Compute(OrtKernelContext* context);
 
  private:
-  Ort::CustomOpApi ort_;
+  OrtCustomOpApi ort_;
   const OrtKernelInfo* info_;
   Ort::AllocatorWithDefaultOptions allocator_;
   float iou_threshold_;

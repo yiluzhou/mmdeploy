@@ -5,6 +5,8 @@
 #include <assert.h>
 #include <onnxruntime_cxx_api.h>
 
+#include "ort_utils.h"
+
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -13,7 +15,7 @@
 namespace mmdeploy {
 struct MMCVRoIAlignRotatedKernel {
  public:
-  MMCVRoIAlignRotatedKernel(Ort::CustomOpApi ort, const OrtKernelInfo* info) : ort_(ort) {
+  MMCVRoIAlignRotatedKernel(OrtCustomOpApi ort, const OrtKernelInfo* info) : ort_(ort) {
     aligned_height_ = ort_.KernelInfoGetAttribute<int64_t>(info, "output_height");
     aligned_width_ = ort_.KernelInfoGetAttribute<int64_t>(info, "output_width");
     sampling_ratio_ = ort_.KernelInfoGetAttribute<int64_t>(info, "sampling_ratio");
@@ -25,7 +27,7 @@ struct MMCVRoIAlignRotatedKernel {
   void Compute(OrtKernelContext* context);
 
  private:
-  Ort::CustomOpApi ort_;
+  OrtCustomOpApi ort_;
   int aligned_height_;
   int aligned_width_;
   float spatial_scale_;
@@ -36,7 +38,7 @@ struct MMCVRoIAlignRotatedKernel {
 
 struct MMCVRoIAlignRotatedCustomOp
     : Ort::CustomOpBase<MMCVRoIAlignRotatedCustomOp, MMCVRoIAlignRotatedKernel> {
-  void* CreateKernel(Ort::CustomOpApi api, const OrtKernelInfo* info) const {
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const {
     return new MMCVRoIAlignRotatedKernel(api, info);
   }
   const char* GetName() const { return "MMCVRoIAlignRotated"; }
