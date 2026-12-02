@@ -1,0 +1,183 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+import os
+import os.path as osp
+
+import numpy as np
+import pytest
+
+onnx = pytest.importorskip('onnx')
+ort = pytest.importorskip('onnxruntime')
+pytest.importorskip('onnxruntime.quantization')
+
+from onnx import TensorProto, helper, numpy_helper  # noqa: E402
+
+from mmdeploy.backend import onnx_precision  # noqa: E402
+
+
+def _make_model(tmp_path, with_custom_op=False):
+    """input [1, 3, 8, 8] -> Conv -> Relu -> (custom op) -> Flatten -> MatMul.
+
+    -> output [1, 4].
+    """
+    rng = np.random.default_rng(0)
+    w = rng.standard_normal((8, 3, 3, 3)).astype(np.float32) * 0.2
+    b = rng.standard_normal(8).astype(np.float32) * 0.1
+    fc = rng.standard_normal((8 * 6 * 6, 4)).astype(np.float32) * 0.05
+    nodes = [
+        helper.make_node('Conv', ['input', 'w', 'b'], ['conv']),
+        helper.make_node('Relu', ['conv'], ['relu']),
+    ]
+    last = 'relu'
+    if with_custom_op:
+        nodes.append(
+            helper.make_node(
+                'MyOp', ['relu'], ['custom'], domain='mmdeploy', name='my_op'))
+        last = 'custom'
+    nodes += [
+        helper.make_node('Flatten', [last], ['flat']),
+        helper.make_node('MatMul', ['flat', 'fc'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 3, 8, 8])
+        ],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, [1, 4])],
+        initializer=[
+            numpy_helper.from_array(w, 'w'),
+            numpy_helper.from_array(b, 'b'),
+            numpy_helper.from_array(fc, 'fc')
+        ])
+    opsets = [helper.make_opsetid('', 13)]
+    if with_custom_op:
+        opsets.append(helper.make_opsetid('mmdeploy', 1))
+    model = helper.make_model(graph, opset_imports=opsets)
+    model.ir_version = 8
+    path = str(tmp_path / 'model.onnx')
+    onnx.save(model, path)
+    return path
+
+
+def _run(path, x):
+    sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
+    return sess.run(None, {'input': x})[0]
+
+
+def _write_calib(tmp_path, n=8):
+    h5py = pytest.importorskip('h5py')
+    path = str(tmp_path / 'calib.h5')
+    rng = np.random.default_rng(1)
+    with h5py.File(path, 'w') as f:
+        group = f.create_group('calib_data').create_group(
+            'end2end').create_group('input')
+        for i in range(n):
+            group.create_dataset(
+                str(i), data=rng.random((1, 3, 8, 8), dtype=np.float32))
+    return path
+
+
+def test_convert_onnx_to_fp16_keeps_io_and_custom_ops(tmp_path):
+    path = _make_model(tmp_path, with_custom_op=True)
+    model = onnx_precision.convert_onnx_to_fp16(path)
+    for value in list(model.graph.input) + list(model.graph.output):
+        assert value.type.tensor_type.elem_type == TensorProto.FLOAT
+    fp16_inits = [
+        i.name for i in model.graph.initializer
+        if i.data_type == TensorProto.FLOAT16
+    ]
+    assert 'w' in fp16_inits or any('w' in n for n in fp16_inits)
+    # the custom op keeps FP32 inputs and outputs: it is fed by a Cast to
+    # FP32 and feeds a Cast to FP16
+    custom = [n for n in model.graph.node if n.op_type == 'MyOp'][0]
+    producers = {o: n for n in model.graph.node for o in n.output}
+    assert producers[custom.input[0]].op_type == 'Cast'
+    assert producers[custom.input[0]].attribute[0].i == TensorProto.FLOAT
+
+
+def test_convert_onnx_to_fp16_runs(tmp_path):
+    path = _make_model(tmp_path)
+    x = np.random.default_rng(2).random((1, 3, 8, 8), dtype=np.float32)
+    ref = _run(path, x)
+    fp16_path = str(tmp_path / 'fp16.onnx')
+    onnx.save(onnx_precision.convert_onnx_to_fp16(path), fp16_path)
+    out = _run(fp16_path, x)
+    assert out.dtype == np.float32
+    np.testing.assert_allclose(out, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_quantize_dynamic(tmp_path):
+    path = _make_model(tmp_path)
+    out_path = str(tmp_path / 'int8.onnx')
+    onnx_precision.quantize_onnx_int8(path, out_path, quant_mode='dynamic')
+    model = onnx.load(out_path)
+    ops = {n.op_type for n in model.graph.node}
+    assert 'MatMulInteger' in ops or 'DynamicQuantizeMatMul' in ops
+    x = np.random.default_rng(3).random((1, 3, 8, 8), dtype=np.float32)
+    np.testing.assert_allclose(
+        _run(out_path, x), _run(path, x), rtol=0.1, atol=0.05)
+
+
+@pytest.mark.parametrize('per_channel', [True, False])
+def test_quantize_static_qdq(tmp_path, per_channel):
+    path = _make_model(tmp_path)
+    out_path = str(tmp_path / 'int8.onnx')
+    onnx_precision.quantize_onnx_int8(
+        path,
+        out_path,
+        quant_mode='static',
+        calib_file=_write_calib(tmp_path),
+        per_channel=per_channel,
+        reduce_range=True)
+    model = onnx.load(out_path)
+    ops = [n.op_type for n in model.graph.node]
+    assert 'QuantizeLinear' in ops and 'DequantizeLinear' in ops
+    x = np.random.default_rng(4).random((1, 3, 8, 8), dtype=np.float32)
+    np.testing.assert_allclose(
+        _run(out_path, x), _run(path, x), rtol=0.1, atol=0.05)
+
+
+def test_quantize_static_needs_calib_file(tmp_path):
+    path = _make_model(tmp_path)
+    with pytest.raises(AssertionError):
+        onnx_precision.quantize_onnx_int8(
+            path, str(tmp_path / 'int8.onnx'), quant_mode='static')
+
+
+def test_quantize_excludes_custom_ops(tmp_path):
+    path = _make_model(tmp_path, with_custom_op=True)
+    out_path = str(tmp_path / 'int8.onnx')
+    # MyOp has no kernel, so calibration cannot run; dynamic mode only
+    # rewrites MatMul and must leave the custom op as it is.
+    onnx_precision.quantize_onnx_int8(path, out_path, quant_mode='dynamic')
+    model = onnx.load(out_path)
+    custom = [n for n in model.graph.node if n.op_type == 'MyOp']
+    assert len(custom) == 1 and custom[0].domain == 'mmdeploy'
+
+
+def test_pre_process_retries_without_symbolic_shape(tmp_path, monkeypatch):
+    from onnxruntime.quantization import shape_inference
+    path = _make_model(tmp_path)
+    calls = []
+
+    def fake_pre_process(src, dst, skip_symbolic_shape=False, **kwargs):
+        calls.append(skip_symbolic_shape)
+        if not skip_symbolic_shape:
+            # what ONNX Runtime does when symbolic shape inference fails
+            with open('sym_shape_infer_temp.onnx', 'w') as f:
+                f.write('debug dump')
+            raise Exception('Incomplete symbolic shape inference')
+        onnx.save(onnx.load(src), dst)
+
+    monkeypatch.setattr(shape_inference, 'quant_pre_process', fake_pre_process)
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    cwd = tmp_path / 'cwd'
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    out = onnx_precision._pre_process(path, str(work_dir), False)
+    assert calls == [False, True]
+    assert out == osp.join(str(work_dir), 'pre.onnx')
+    assert osp.exists(out)
+    # the debug dump stays out of the caller's working directory
+    assert os.listdir(cwd) == []

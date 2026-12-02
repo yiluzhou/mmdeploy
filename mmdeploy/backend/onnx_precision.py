@@ -196,6 +196,45 @@ def _ensure_opset(model: onnx.ModelProto, min_opset: int) -> onnx.ModelProto:
             f'onnx_config=dict(opset_version={min_opset}).') from e
 
 
+@contextlib.contextmanager
+def _working_dir(path: str):
+    old = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(old)
+
+
+def _pre_process(src_path: str, tmp_dir: str, has_custom_ops: bool) -> str:
+    """Run ``quant_pre_process``; return the path of the model to quantize.
+
+    Symbolic shape inference cannot handle custom ops, and on models it cannot
+    finish (e.g. data-dependent shapes after NMS) it fails; then run the pre-
+    processing without it. It runs in ``tmp_dir`` because ONNX Runtime dumps a
+    debug model into the working directory when symbolic shape inference fails.
+    """
+    from onnxruntime.quantization.shape_inference import quant_pre_process
+    logger = get_root_logger()
+    pre_path = osp.join(tmp_dir, 'pre.onnx')
+    with _working_dir(tmp_dir):
+        try:
+            try:
+                quant_pre_process(
+                    src_path, pre_path, skip_symbolic_shape=has_custom_ops)
+            except Exception as e:
+                if has_custom_ops:
+                    raise
+                logger.info(f'Symbolic shape inference failed ({e}); '
+                            'pre-processing without it.')
+                quant_pre_process(src_path, pre_path, skip_symbolic_shape=True)
+        except Exception as e:
+            logger.warning(f'quant_pre_process failed ({e}); '
+                           'quantizing the model as exported.')
+            return src_path
+    return pre_path
+
+
 def quantize_onnx_int8(model_path: str,
                        output_path: str,
                        quant_mode: str = 'static',
@@ -264,19 +303,7 @@ def quantize_onnx_int8(model_path: str,
         src_path = osp.join(tmp_dir, 'named.onnx')
         onnx.save(model, src_path)
         if pre_process:
-            pre_path = osp.join(tmp_dir, 'pre.onnx')
-            from onnxruntime.quantization.shape_inference import \
-                quant_pre_process
-            try:
-                # Symbolic shape inference cannot handle custom ops.
-                quant_pre_process(
-                    src_path,
-                    pre_path,
-                    skip_symbolic_shape=len(custom_nodes) > 0)
-                src_path = pre_path
-            except Exception as e:
-                logger.warning(f'quant_pre_process failed ({e}); '
-                               'quantizing the model as exported.')
+            src_path = _pre_process(src_path, tmp_dir, len(custom_nodes) > 0)
         exclude = list(nodes_to_exclude or []) + custom_nodes
         options = dict(extra_options or {})
 
@@ -322,7 +349,7 @@ def quantize_onnx_int8(model_path: str,
             logger.info(f'Calibrating on {reader.length} samples '
                         f'({calibrate_method}).')
             try:
-                with _calibration_with_custom_ops():
+                with _calibration_with_custom_ops(len(custom_nodes) > 0):
                     quantize_static(
                         src_path,
                         output_path,
@@ -353,15 +380,15 @@ def get_custom_ops_library() -> Optional[str]:
 
 
 @contextlib.contextmanager
-def _calibration_with_custom_ops():
+def _calibration_with_custom_ops(has_custom_ops: bool = True):
     """Register MMDeploy's ORT custom ops in the calibration sessions.
 
     onnxruntime.quantization builds its calibration session with fresh
     SessionOptions; models with custom ops (NMS, RoIAlign, ...) would not load
-    without the library.
+    without the library. Models without custom ops calibrate as they are.
     """
     from onnxruntime.quantization import calibrate
-    lib = get_custom_ops_library()
+    lib = get_custom_ops_library() if has_custom_ops else None
     origin = calibrate.CalibraterBase.create_inference_session
     if lib is None:
         yield
