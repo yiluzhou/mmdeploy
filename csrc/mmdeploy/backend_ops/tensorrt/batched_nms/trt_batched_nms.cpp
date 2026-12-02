@@ -11,7 +11,6 @@
 
 namespace mmdeploy {
 using namespace nvinfer1;
-using nvinfer1::plugin::NMSParameters;
 
 namespace {
 static const char* NMS_PLUGIN_VERSION{"1"};
@@ -183,7 +182,7 @@ IPluginV2Ext* TRTBatchedNMSCreator::createPlugin(const char* name,
   const PluginField* fields = fc->fields;
   bool clipBoxes = true;
   bool returnIndex = false;
-  nvinfer1::plugin::NMSParameters params{};
+  NMSParameters params{};
 
   for (int i = 0; i < fc->nbFields; ++i) {
     const char* attrName = fields[i].name;

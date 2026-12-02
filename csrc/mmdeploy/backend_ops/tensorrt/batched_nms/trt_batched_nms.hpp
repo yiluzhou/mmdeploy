@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "NvInferPluginUtils.h"
+#include "trt_plugin_helper.hpp"
 #include "trt_plugin_base.hpp"
 namespace mmdeploy {
 
@@ -14,7 +14,7 @@ enum NMSReturnType { RETURN_DETS = 1, RETURN_INDEX = 1 << 1 };
 
 class TRTBatchedNMS : public TRTPluginBase {
  public:
-  TRTBatchedNMS(const std::string& name, nvinfer1::plugin::NMSParameters param, bool returnIndex);
+  TRTBatchedNMS(const std::string& name, NMSParameters param, bool returnIndex);
 
   TRTBatchedNMS(const std::string& name, const void* data, size_t length);
 
@@ -57,7 +57,7 @@ class TRTBatchedNMS : public TRTPluginBase {
   void setClipParam(bool clip);
 
  private:
-  nvinfer1::plugin::NMSParameters param{};
+  NMSParameters param{};
   bool mClipBoxes{};
   bool mReturnIndex{};
 };

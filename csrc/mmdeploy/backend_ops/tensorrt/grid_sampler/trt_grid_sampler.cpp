@@ -107,10 +107,19 @@ int TRTGridSampler::enqueue(const nvinfer1::PluginTensorDesc *inputDesc,
 
   auto data_type = inputDesc[0].type;
 
+  // Dims::d is int64_t since TensorRT 10; the kernel takes int.
+  int output_dims_i[nvinfer1::Dims::MAX_DIMS], input_dims_i[nvinfer1::Dims::MAX_DIMS],
+      grid_dims_i[nvinfer1::Dims::MAX_DIMS];
+  for (int i = 0; i < nvinfer1::Dims::MAX_DIMS; ++i) {
+    output_dims_i[i] = static_cast<int>(output_dims.d[i]);
+    input_dims_i[i] = static_cast<int>(input_dims.d[i]);
+    grid_dims_i[i] = static_cast<int>(grid_dims.d[i]);
+  }
+
   switch (data_type) {
     case nvinfer1::DataType::kFLOAT:
       grid_sample<float>((float *)outputs[0], (float *)inputs[0], (float *)inputs[1],
-                         &(output_dims.d[0]), &(input_dims.d[0]), &(grid_dims.d[0]),
+                         output_dims_i, input_dims_i, grid_dims_i,
                          input_dims.nbDims, interp_mode, padding_mode, mAlignCorners, stream);
       break;
     default:

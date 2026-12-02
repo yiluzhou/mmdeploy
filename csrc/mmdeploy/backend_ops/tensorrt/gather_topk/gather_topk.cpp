@@ -78,8 +78,12 @@ size_t GatherTopk::getWorkspaceSize(const nvinfer1::PluginTensorDesc *inputs, in
 int GatherTopk::enqueue(const nvinfer1::PluginTensorDesc *inputDesc,
                         const nvinfer1::PluginTensorDesc *outputDesc, const void *const *inputs,
                         void *const *outputs, void *workSpace, cudaStream_t stream) TRT_NOEXCEPT {
-  const int *dims = &(inputDesc[0].dims.d[0]);
-  const int *indices_dims = &(inputDesc[1].dims.d[0]);
+  // Dims::d is int64_t since TensorRT 10; the kernel takes int.
+  int dims[nvinfer1::Dims::MAX_DIMS], indices_dims[nvinfer1::Dims::MAX_DIMS];
+  for (int i = 0; i < nvinfer1::Dims::MAX_DIMS; ++i) {
+    dims[i] = static_cast<int>(inputDesc[0].dims.d[i]);
+    indices_dims[i] = static_cast<int>(inputDesc[1].dims.d[i]);
+  }
   int nbDims = inputDesc[0].dims.nbDims;
   int indice_nbDims = inputDesc[1].dims.nbDims;
 

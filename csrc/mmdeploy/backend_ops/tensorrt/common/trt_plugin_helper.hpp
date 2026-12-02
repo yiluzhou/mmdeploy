@@ -10,6 +10,18 @@
 
 cudnnStatus_t convert_trt2cudnn_dtype(nvinfer1::DataType trt_dtype, cudnnDataType_t* cudnn_dtype);
 
+namespace mmdeploy {
+// Same layout as `nvinfer1::plugin::NMSParameters`, which TensorRT 11 removed
+// from NvInferPluginUtils.h. The NMS plugins serialize it with sizeof(), so the
+// layout must not change.
+struct NMSParameters {
+  bool shareLocation;
+  int32_t backgroundLabelId, numClasses, topK, keepTopK;
+  float scoreThreshold, iouThreshold;
+  bool isNormalized;
+};
+}  // namespace mmdeploy
+
 // Enumerator for status
 typedef enum {
   STATUS_SUCCESS = 0,

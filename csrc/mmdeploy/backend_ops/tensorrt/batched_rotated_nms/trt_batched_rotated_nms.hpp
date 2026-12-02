@@ -5,12 +5,12 @@
 #include <string>
 #include <vector>
 
-#include "NvInferPluginUtils.h"
+#include "trt_plugin_helper.hpp"
 #include "trt_plugin_base.hpp"
 namespace mmdeploy {
 class TRTBatchedRotatedNMS : public TRTPluginBase {
  public:
-  TRTBatchedRotatedNMS(const std::string& name, nvinfer1::plugin::NMSParameters param);
+  TRTBatchedRotatedNMS(const std::string& name, NMSParameters param);
 
   TRTBatchedRotatedNMS(const std::string& name, const void* data, size_t length);
 
@@ -53,7 +53,7 @@ class TRTBatchedRotatedNMS : public TRTPluginBase {
   void setClipParam(bool clip);
 
  private:
-  nvinfer1::plugin::NMSParameters param{};
+  NMSParameters param{};
   bool mClipBoxes{};
 };
 
