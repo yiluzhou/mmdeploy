@@ -1,106 +1,76 @@
-FROM nvcr.io/nvidia/tensorrt:22.04-py3
+# MMDeploy (modernize-2026 branch) for NVIDIA GPUs: Python, PyTorch, MMCV
+# with CUDA operators, MMPretrain, MMDetection, MMPose, ONNX Runtime 1.32
+# (CPU and CUDA) and TensorRT 11.5, the custom operators of both backends and
+# the SDK (C++ and Python) for the cpu and cuda devices.
+#
+#   docker build -t mmdeploy:gpu --build-arg TORCH_CUDA_ARCH_LIST=8.6 docker/GPU/
+#   docker run --gpus all -it mmdeploy:gpu
+#
+# Everything is built from the branches on GitHub (FORK, BRANCH), not from
+# the local files; rebuild with --no-cache to pick up new commits.
+ARG PYTORCH="2.15.0"
+ARG CUDA="13.4"
+FROM pytorch/pytorch:${PYTORCH}-cuda${CUDA}-cudnn9-devel
 
-ARG CUDA=11.3
-ARG PYTHON_VERSION=3.8
-ARG TORCH_VERSION=1.10.0
-ARG TORCHVISION_VERSION=0.11.0
-ARG ONNXRUNTIME_VERSION=1.8.1
-ARG PPLCV_VERSION=0.7.0
-ENV FORCE_CUDA="1"
-ARG MMCV_VERSION=">=2.0.0rc2"
-ARG MMENGINE_VERSION=">=0.3.0"
+ARG FORK=https://github.com/yiluzhou
+ARG BRANCH=modernize-2026
+ARG MMDEPLOY_BRANCH=${BRANCH}
+# GPUs to compile MMCV, the TensorRT operators and ppl.cv for. One value (your
+# GPU's compute capability) builds much faster.
+ARG TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 8.9 9.0 10.0 12.0+PTX"
+ARG MAX_JOBS=8
+ARG TRT_VERSION=11.5.0.63
+# CUDA suffix of the TensorRT header packages in NVIDIA's apt repository
+ARG TRT_APT_CUDA=13.5
 
-ENV DEBIAN_FRONTEND=noninteractive
+# The image's Python is the system Python 3.12 of Ubuntu 24.04
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PIP_NO_CACHE_DIR=1 \
+    FORCE_CUDA=1 \
+    TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
+    MAX_JOBS=${MAX_JOBS}
 
-### change the system source for installing libs
-ARG USE_SRC_INSIDE=false
-RUN if [ ${USE_SRC_INSIDE} == true ] ; \
-    then \
-        sed -i s/archive.ubuntu.com/mirrors.aliyun.com/g /etc/apt/sources.list ; \
-        sed -i s/security.ubuntu.com/mirrors.aliyun.com/g /etc/apt/sources.list ; \
-        echo "Use aliyun source for installing libs" ; \
-    else \
-        echo "Keep the download source unchanged" ; \
-    fi
+# libnvinfer-headers*-dev: the TensorRT headers only (the libraries come from
+# the tensorrt-cu13 wheel)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake git libopencv-dev ninja-build \
+        unzip wget \
+        libnvinfer-headers-dev=${TRT_VERSION}-1+cuda${TRT_APT_CUDA} \
+        libnvinfer-headers-plugin-dev=${TRT_VERSION}-1+cuda${TRT_APT_CUDA} \
+    && rm -rf /var/lib/apt/lists/*
 
-### update apt and install libs
-RUN apt-get update &&\
-    apt-get install -y vim libsm6 libxext6 libxrender-dev libgl1-mesa-glx git wget libssl-dev libopencv-dev libspdlog-dev --no-install-recommends &&\
-    rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --recursive -b ${MMDEPLOY_BRANCH} ${FORK}/mmdeploy.git /mmdeploy
+WORKDIR /mmdeploy
 
-RUN curl -fsSL -v -o ~/miniconda.sh -O  https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh  && \
-    chmod +x ~/miniconda.sh && \
-    bash ~/miniconda.sh -b -p /opt/conda && \
-    rm ~/miniconda.sh && \
-    /opt/conda/bin/conda install -y python=${PYTHON_VERSION} conda-build pyyaml numpy ipython cython typing typing_extensions mkl mkl-include ninja && \
-    /opt/conda/bin/conda clean -ya
+# MMEngine, MMCV (with CUDA operators), MMPretrain, MMDetection and MMPose
+RUN FORK=${FORK} BRANCH=${BRANCH} bash tools/scripts/install_openmmlab.sh
 
-### change the pip source for installing packages
-RUN if [ ${USE_SRC_INSIDE} == true ] ; \
-    then \
-        /opt/conda/bin/pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple; \
-        echo "pip using tsinghua source" ; \
-    else \
-        echo "Keep pip the download source unchanged" ; \
-    fi
+RUN pip install onnx==1.23.2 onnxruntime-gpu==1.32.0 onnxconverter-common==1.16.0 \
+        tensorrt-cu13==${TRT_VERSION} h5py
 
-### install pytorch openmim
-RUN /opt/conda/bin/conda install pytorch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION} cudatoolkit=${CUDA} -c pytorch -c conda-forge -y \
-    && /opt/conda/bin/pip install --no-cache-dir openmim
+ENV ONNXRUNTIME_DIR=/opt/backend_sdks/onnxruntime-linux-x64-gpu-1.32.0 \
+    TENSORRT_DIR=/opt/backend_sdks/TensorRT-${TRT_VERSION} \
+    CUDNN_DIR=/opt/backend_sdks/cudnn \
+    PPLCV_DIR=/opt/backend_sdks/ppl.cv-0.7.1
+ENV LD_LIBRARY_PATH=${ONNXRUNTIME_DIR}/lib:${TENSORRT_DIR}/lib:${CUDNN_DIR}/lib:${LD_LIBRARY_PATH}
 
-### pytorch mmcv onnxruntime
-RUN /opt/conda/bin/mim install --no-cache-dir "mmcv"${MMCV_VERSION} onnxruntime-gpu==${ONNXRUNTIME_VERSION} mmengine${MMENGINE_VERSION}
+RUN export PPLCV_CUDA_ARCHS="$(echo "$TORCH_CUDA_ARCH_LIST" | sed 's/+PTX//g; s/\.//g')" && \
+    PREFIX=/opt/backend_sdks TRT_INCLUDE=/usr/include/x86_64-linux-gnu \
+        bash tools/scripts/get_backend_sdks.sh ort-gpu trt cudnn pplcv
 
-ENV PATH /opt/conda/bin:$PATH
-WORKDIR /root/workspace
+# Custom operators of ONNX Runtime and TensorRT, and the SDK
+RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_ARCHITECTURES="$(echo "$TORCH_CUDA_ARCH_LIST" | sed 's/+PTX//g; s/\.//g; s/ /;/g')" \
+        -DMMDEPLOY_TARGET_DEVICES="cpu;cuda" -DMMDEPLOY_TARGET_BACKENDS="ort;trt" \
+        -DONNXRUNTIME_DIR=${ONNXRUNTIME_DIR} -DTENSORRT_DIR=${TENSORRT_DIR} \
+        -DCUDNN_DIR=${CUDNN_DIR} -Dpplcv_DIR=${PPLCV_DIR}/lib/cmake/ppl \
+        -DMMDEPLOY_BUILD_SDK=ON -DMMDEPLOY_BUILD_SDK_PYTHON_API=ON \
+        -DMMDEPLOY_BUILD_EXAMPLES=ON -DMMDEPLOY_CODEBASES="mmcls;mmdet;mmpose" \
+        -DPython_EXECUTABLE="$(which python)" && \
+    cmake --build build -j ${MAX_JOBS} && cmake --install build && \
+    pip install --no-build-isolation -e .
 
-### get onnxruntime
-RUN wget https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz \
-    && tar -zxvf onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz
-
-### cp trt from pip to conda
-RUN cp -r /usr/local/lib/python${PYTHON_VERSION}/dist-packages/tensorrt* /opt/conda/lib/python${PYTHON_VERSION}/site-packages/
-
-### install mmdeploy
-ENV ONNXRUNTIME_DIR=/root/workspace/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}
-ENV TENSORRT_DIR=/workspace/tensorrt
-ARG VERSION
-RUN git clone -b main https://github.com/open-mmlab/mmdeploy &&\
-    cd mmdeploy &&\
-    if [ -z ${VERSION} ] ; then echo "No MMDeploy version passed in, building on main" ; else git checkout tags/v${VERSION} -b tag_v${VERSION} ; fi &&\
-    git submodule update --init --recursive &&\
-    mkdir -p build &&\
-    cd build &&\
-    cmake -DMMDEPLOY_TARGET_BACKENDS="ort;trt" .. &&\
-    make -j$(nproc) &&\
-    cd .. &&\
-    /opt/conda/bin/mim install -e .
-
-### build sdk
-RUN git clone https://github.com/openppl-public/ppl.cv.git &&\
-    cd ppl.cv &&\
-    git checkout tags/v${PPLCV_VERSION} -b v${PPLCV_VERSION} &&\
-    ./build.sh cuda
-
-ENV BACKUP_LD_LIBRARY_PATH=$LD_LIBRARY_PATH
-ENV LD_LIBRARY_PATH=/usr/local/cuda/compat/lib.real/:$LD_LIBRARY_PATH
-
-RUN cd /root/workspace/mmdeploy &&\
-    rm -rf build/CM* build/cmake-install.cmake build/Makefile build/csrc &&\
-    mkdir -p build && cd build &&\
-    cmake .. \
-        -DMMDEPLOY_BUILD_SDK=ON \
-        -DMMDEPLOY_BUILD_EXAMPLES=ON \
-        -DCMAKE_CXX_COMPILER=g++ \
-        -Dpplcv_DIR=/root/workspace/ppl.cv/cuda-build/install/lib/cmake/ppl \
-        -DTENSORRT_DIR=${TENSORRT_DIR} \
-        -DONNXRUNTIME_DIR=${ONNXRUNTIME_DIR} \
-        -DMMDEPLOY_BUILD_SDK_PYTHON_API=ON \
-        -DMMDEPLOY_TARGET_DEVICES="cuda;cpu" \
-        -DMMDEPLOY_TARGET_BACKENDS="ort;trt" \
-        -DMMDEPLOY_CODEBASES=all &&\
-    make -j$(nproc) && make install &&\
-    export SPDLOG_LEVEL=warn &&\
-    if [ -z ${VERSION} ] ; then echo "Built MMDeploy for GPU devices successfully!" ; else echo "Built MMDeploy version v${VERSION} for GPU devices successfully!" ; fi
-
-ENV LD_LIBRARY_PATH="/root/workspace/mmdeploy/build/lib:${BACKUP_LD_LIBRARY_PATH}"
+# mmdeploy_runtime (the SDK's Python API) and the SDK libraries
+ENV PYTHONPATH=/mmdeploy/build/lib \
+    LD_LIBRARY_PATH=/mmdeploy/build/lib:${LD_LIBRARY_PATH}
