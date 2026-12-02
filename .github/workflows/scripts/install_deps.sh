@@ -18,8 +18,8 @@ python -m pip install --no-build-isolation -v \
     "mmcv @ git+${FORK}/mmcv.git@${BRANCH}"
 python -m pip install "xtcocotools @ git+${FORK}/xtcocoapi.git@${BRANCH}"
 # The codebases are installed without their pinned requirements; their
-# runtime dependencies are listed below.
-python -m pip install --no-deps \
+# runtime dependencies are listed below. Their setup.py imports torch.
+python -m pip install --no-deps --no-build-isolation \
     "mmpretrain @ git+${FORK}/mmpretrain.git@${BRANCH}" \
     "mmdet @ git+${FORK}/mmdetection.git@${BRANCH}" \
     "mmpose @ git+${FORK}/mmpose.git@${BRANCH}"
