@@ -153,7 +153,7 @@ class ORTWrapper(BaseWrapper):
             Dict[str, torch.Tensor]: The output name and tensor pairs.
         """
         if self._cuda_graph:
-            return self.__forward_graph(inputs)
+            return self.__ort_execute(None, graph_inputs=inputs)
         for name, input_tensor in inputs.items():
             # set io binding for inputs/outputs
             input_type = self._input_metas[name].type
@@ -216,7 +216,7 @@ class ORTWrapper(BaseWrapper):
         run_options = ort.RunOptions()
         run_options.add_run_config_entry('gpu_graph_id', str(graph_id))
         torch.cuda.synchronize()
-        self.__ort_execute(io_binding, run_options)
+        self.sess.run_with_iobinding(io_binding, run_options)
         return {
             name: (static_out[name].float() if static_out[name].dtype
                    == torch.float16 else static_out[name]).cpu()
@@ -259,13 +259,17 @@ class ORTWrapper(BaseWrapper):
 
     @TimeCounter.count_time(Backend.ONNXRUNTIME.value)
     def __ort_execute(self,
-                      io_binding: ort.IOBinding,
-                      run_options: Optional[ort.RunOptions] = None):
+                      io_binding: Optional[ort.IOBinding],
+                      graph_inputs: Optional[Dict[str, torch.Tensor]] = None):
         """Run inference with ONNXRuntime session.
 
         Args:
             io_binding (ort.IOBinding): To bind input/output to a specified
                 device, e.g. GPU.
-            run_options (ort.RunOptions | None): Options of this run.
+            graph_inputs (dict[str, Tensor] | None): With a CUDA graph, the
+                inputs: the whole call (copies included, as without a graph)
+                runs here so that the timer measures the same work.
         """
-        self.sess.run_with_iobinding(io_binding, run_options)
+        if graph_inputs is not None:
+            return self.__forward_graph(graph_inputs)
+        self.sess.run_with_iobinding(io_binding)
