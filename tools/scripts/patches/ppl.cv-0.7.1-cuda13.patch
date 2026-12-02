@@ -1,0 +1,719 @@
+diff --git a/cmake/cuda.cmake b/cmake/cuda.cmake
+index 938be87..cd3d2fa 100644
+--- a/cmake/cuda.cmake
++++ b/cmake/cuda.cmake
+@@ -5,27 +5,13 @@ if(PPLCV_USE_MSVC_STATIC_RUNTIME)
+ endif()
+
+ set(_NVCC_FLAGS )
+-set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_35,code=sm_35")
+-set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_37,code=sm_37")
+-set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_50,code=sm_50")
+-set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_53,code=sm_53")
+-if(CUDA_VERSION_MAJOR VERSION_GREATER_EQUAL "8")
+-    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_60,code=sm_60")
+-    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_61,code=sm_61")
++# CUDA 13 supports SM 7.5 and newer only; -DPPLCV_CUDA_ARCHS="86" builds less
++if(NOT PPLCV_CUDA_ARCHS)
++    set(PPLCV_CUDA_ARCHS 75 80 86 89 90 100 120)
+ endif()
+-if(CUDA_VERSION_MAJOR VERSION_GREATER_EQUAL "9")
+-    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_70,code=sm_70")
+-endif()
+-if(CUDA_VERSION_MAJOR VERSION_GREATER_EQUAL "10")
+-    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_72,code=sm_72")
+-    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_75,code=sm_75")
+-endif()
+-if (CUDA_VERSION_MAJOR VERSION_GREATER_EQUAL "11")
+-    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_80,code=sm_80")
+-    if (CUDA_VERSION_MINOR VERSION_GREATER_EQUAL "1")
+-        set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_86,code=sm_86")
+-    endif ()
+-endif ()
++foreach(_arch ${PPLCV_CUDA_ARCHS})
++    set(_NVCC_FLAGS "${_NVCC_FLAGS} -gencode arch=compute_${_arch},code=sm_${_arch}")
++endforeach()
+ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${_NVCC_FLAGS}")
+
+ # --------------------------------------------------------------------------- #
+diff --git a/src/ppl/cv/cuda/resize.cu b/src/ppl/cv/cuda/resize.cu
+index 1eeace4..257f82e 100644
+--- a/src/ppl/cv/cuda/resize.cu
++++ b/src/ppl/cv/cuda/resize.cu
+@@ -16,6 +16,7 @@
+
+ #include "ppl/cv/cuda/resize.h"
+
++#include "utility/texture.hpp"
+ #include "utility/utility.hpp"
+
+ using namespace ppl::common;
+@@ -29,13 +30,6 @@ namespace cuda {
+ #define INTER_RESIZE_COEF_SCALE (1 << INTER_RESIZE_COEF_BITS)
+ #define CAST_BITS (INTER_RESIZE_COEF_BITS << 1)
+
+-static texture<uchar, cudaTextureType2D,
+-               cudaReadModeNormalizedFloat> uchar_c1_ref;
+-static texture<uchar4, cudaTextureType2D,
+-               cudaReadModeNormalizedFloat> uchar_c4_ref;
+-static texture<float, cudaTextureType2D,
+-               cudaReadModeElementType> float_c1_ref;
+-
+ template <typename T>
+ __DEVICE__
+ T bilinearSample(T values[][2], int x0, int x1, int y0, int y1);
+@@ -110,7 +104,7 @@ uchar4 bilinearSample(uchar4 values[][2], int x0, int x1, int y0, int y1) {
+ }
+
+ __global__
+-void resizeLinearTextureKernel(uchar* dst, int dst_rows, int dst_cols,
++void resizeLinearTextureKernel(cudaTextureObject_t src_tex, uchar* dst, int dst_rows, int dst_cols,
+                                int channels, int dst_stride, float col_scale,
+                                float row_scale) {
+   int element_x = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -123,14 +117,14 @@ void resizeLinearTextureKernel(uchar* dst, int dst_rows, int dst_cols,
+   float coordinate_y = (element_y + 0.5f) * row_scale;
+
+   if (channels == 1) {
+-    float value = tex2D(uchar_c1_ref, coordinate_x, coordinate_y);
++    float value = tex2D<float>(src_tex, coordinate_x, coordinate_y);
+     value *= 255.0f;
+
+     uchar* output = (uchar*)(dst + element_y * dst_stride);
+     output[element_x] = saturateCast(value);
+   }
+   else {  // channels == 4
+-    float4 value = tex2D(uchar_c4_ref, coordinate_x, coordinate_y);
++    float4 value = tex2D<float4>(src_tex, coordinate_x, coordinate_y);
+     value.x *= 255.0f;
+     value.y *= 255.0f;
+     value.z *= 255.0f;
+@@ -142,7 +136,7 @@ void resizeLinearTextureKernel(uchar* dst, int dst_rows, int dst_cols,
+ }
+
+ __global__
+-void resizeLinearTextureKernel(float* dst, int dst_rows, int dst_cols,
++void resizeLinearTextureKernel(cudaTextureObject_t src_tex, float* dst, int dst_rows, int dst_cols,
+                                int channels, int dst_stride, float col_scale,
+                                float row_scale) {
+   int element_x = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -155,7 +149,7 @@ void resizeLinearTextureKernel(float* dst, int dst_rows, int dst_cols,
+   float coordinate_y = (element_y + 0.5f) * row_scale;
+
+   if (channels == 1) {
+-    float value = tex2D(float_c1_ref, coordinate_x, coordinate_y);
++    float value = tex2D<float>(src_tex, coordinate_x, coordinate_y);
+
+     float* output = (float*)(dst + element_y * dst_stride);
+     output[element_x] = value;
+@@ -742,7 +736,7 @@ void resizeAreaC4Kernel1(const T* src, int src_rows, int src_cols,
+ }
+
+ __global__
+-void resizeAreaTextureKernel(uchar* dst, int dst_rows, int dst_cols,
++void resizeAreaTextureKernel(cudaTextureObject_t src_tex, uchar* dst, int dst_rows, int dst_cols,
+                              int channels, int dst_stride, float col_scale,
+                              float row_scale, float inv_col_scale,
+                              float inv_row_scale) {
+@@ -764,14 +758,14 @@ void resizeAreaTextureKernel(uchar* dst, int dst_rows, int dst_cols,
+   float_y += (int_y + 0.5f);
+
+   if (channels == 1) {
+-    float value = tex2D(uchar_c1_ref, float_x, float_y);
++    float value = tex2D<float>(src_tex, float_x, float_y);
+     value *= 255.0f;
+
+     uchar* output = (uchar*)(dst + element_y * dst_stride);
+     output[element_x] = saturateCast(value);
+   }
+   else {  // channels == 4
+-    float4 value = tex2D(uchar_c4_ref, float_x, float_y);
++    float4 value = tex2D<float4>(src_tex, float_x, float_y);
+     value.x *= 255.0f;
+     value.y *= 255.0f;
+     value.z *= 255.0f;
+@@ -783,7 +777,7 @@ void resizeAreaTextureKernel(uchar* dst, int dst_rows, int dst_cols,
+ }
+
+ __global__
+-void resizeAreaTextureKernel(float* dst, int dst_rows, int dst_cols,
++void resizeAreaTextureKernel(cudaTextureObject_t src_tex, float* dst, int dst_rows, int dst_cols,
+                              int channels, int dst_stride, float col_scale,
+                              float row_scale, float inv_col_scale,
+                              float inv_row_scale) {
+@@ -805,7 +799,7 @@ void resizeAreaTextureKernel(float* dst, int dst_rows, int dst_cols,
+   float_y += (int_y + 0.5f);
+
+   if (channels == 1) {
+-    float value = tex2D(float_c1_ref, float_x, float_y);
++    float value = tex2D<float>(src_tex, float_x, float_y);
+
+     float* output = (float*)(dst + element_y * dst_stride);
+     output[element_x] = value;
+@@ -1028,6 +1022,7 @@ RetCode resize(const uchar* src, int src_rows, int src_cols, int channels,
+              interpolation == INTERPOLATION_AREA);
+
+   cudaError_t code;
++  cudaTextureObject_t src_tex = 0;
+   if (src_rows == dst_rows && src_cols == dst_cols &&
+       src_stride == dst_stride) {
+     if (src != dst) {
+@@ -1061,36 +1056,30 @@ RetCode resize(const uchar* src, int src_rows, int src_cols, int channels,
+
+   if (interpolation == INTERPOLATION_LINEAR) {
+     if (channels == 1 && (src_pitch & (texture_alignment - 1)) == 0) {
+-      cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar>();
+-      uchar_c1_ref.normalized = false;
+-      uchar_c1_ref.filterMode = cudaFilterModeLinear;
+-      uchar_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-      uchar_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-      code = cudaBindTexture2D(0, uchar_c1_ref, src, desc, src_cols, src_rows,
+-                               (size_t)src_stride);
++      code = createTexture2D<uchar>(src, src_cols, src_rows,
++          (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      resizeLinearTextureKernel<<<grid, block, 0, stream>>>(dst, dst_rows,
++      resizeLinearTextureKernel<<<grid, block, 0, stream>>>(src_tex, dst, dst_rows,
+           dst_cols, channels, dst_stride, col_scale, row_scale);
++
++      destroyTexture2D(src_tex, stream);
+     }
+     else if (channels == 4 && (src_pitch & (texture_alignment - 1)) == 0) {
+-      cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
+-      uchar_c4_ref.normalized = false;
+-      uchar_c4_ref.filterMode = cudaFilterModeLinear;
+-      uchar_c4_ref.addressMode[0] = cudaAddressModeClamp;
+-      uchar_c4_ref.addressMode[1] = cudaAddressModeClamp;
+-      code = cudaBindTexture2D(0, uchar_c4_ref, src, desc, src_cols, src_rows,
+-                               (size_t)src_stride);
++      code = createTexture2D<uchar4>(src, src_cols, src_rows,
++          (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      resizeLinearTextureKernel<<<grid, block, 0, stream>>>(dst, dst_rows,
++      resizeLinearTextureKernel<<<grid, block, 0, stream>>>(src_tex, dst, dst_rows,
+           dst_cols, channels, dst_stride, col_scale, row_scale);
++
++      destroyTexture2D(src_tex, stream);
+     }
+     else {
+       resizeLinearKernel<<<grid, block, 0, stream>>>(src, src_rows, src_cols,
+@@ -1154,38 +1143,32 @@ RetCode resize(const uchar* src, int src_rows, int src_cols, int channels,
+     }
+     else {
+       if (channels == 1 && (src_pitch & (texture_alignment - 1)) == 0) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar>();
+-        uchar_c1_ref.normalized = false;
+-        uchar_c1_ref.filterMode = cudaFilterModeLinear;
+-        uchar_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-        uchar_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, uchar_c1_ref, src, desc, src_cols, src_rows,
+-                                (size_t)src_stride);
++        code = createTexture2D<uchar>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+         if (code != cudaSuccess) {
+           LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+           return RC_DEVICE_RUNTIME_ERROR;
+         }
+
+-        resizeAreaTextureKernel<<<grid, block, 0, stream>>>(dst, dst_rows,
++        resizeAreaTextureKernel<<<grid, block, 0, stream>>>(src_tex, dst, dst_rows,
+             dst_cols, channels, dst_stride, col_scale, row_scale, inv_col_scale,
+             inv_row_scale);
++
++        destroyTexture2D(src_tex, stream);
+       }
+       else if (channels == 4 && (src_pitch & (texture_alignment - 1)) == 0) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
+-        uchar_c4_ref.normalized = false;
+-        uchar_c4_ref.filterMode = cudaFilterModeLinear;
+-        uchar_c4_ref.addressMode[0] = cudaAddressModeClamp;
+-        uchar_c4_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, uchar_c4_ref, src, desc, src_cols, src_rows,
+-                                (size_t)src_stride);
++        code = createTexture2D<uchar4>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+         if (code != cudaSuccess) {
+           LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+           return RC_DEVICE_RUNTIME_ERROR;
+         }
+
+-        resizeAreaTextureKernel<<<grid, block, 0, stream>>>(dst, dst_rows,
++        resizeAreaTextureKernel<<<grid, block, 0, stream>>>(src_tex, dst, dst_rows,
+             dst_cols, channels, dst_stride, col_scale, row_scale, inv_col_scale,
+             inv_row_scale);
++
++        destroyTexture2D(src_tex, stream);
+       }
+       else {
+         resizeAreaKernel2<<<grid, block, 0, stream>>>(src, src_rows, src_cols,
+@@ -1222,6 +1205,7 @@ RetCode resize(const float* src, int src_rows, int src_cols, int channels,
+              interpolation == INTERPOLATION_AREA);
+
+   cudaError_t code;
++  cudaTextureObject_t src_tex = 0;
+   if (src_rows == dst_rows && src_cols == dst_cols &&
+       src_stride == dst_stride) {
+     if (src != dst) {
+@@ -1256,20 +1240,17 @@ RetCode resize(const float* src, int src_rows, int src_cols, int channels,
+
+   if (interpolation == INTERPOLATION_LINEAR) {
+     if (channels == 1 && (src_pitch & (texture_alignment - 1)) == 0) {
+-      cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
+-      float_c1_ref.normalized = false;
+-      float_c1_ref.filterMode = cudaFilterModeLinear;
+-      float_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-      float_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-      code = cudaBindTexture2D(0, float_c1_ref, src, desc, src_cols, src_rows,
+-                               (size_t)src_stride * sizeof(float));
++      code = createTexture2D<float>(src, src_cols, src_rows,
++          (size_t)src_stride * sizeof(float), cudaReadModeElementType, &src_tex);
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      resizeLinearTextureKernel<<<grid, block, 0, stream>>>(dst, dst_rows,
++      resizeLinearTextureKernel<<<grid, block, 0, stream>>>(src_tex, dst, dst_rows,
+           dst_cols, channels, dst_stride, col_scale, row_scale);
++
++      destroyTexture2D(src_tex, stream);
+     }
+     else {
+       resizeLinearKernel<<<grid, block, 0, stream>>>(src, src_rows, src_cols,
+@@ -1333,21 +1314,18 @@ RetCode resize(const float* src, int src_rows, int src_cols, int channels,
+     }
+     else {
+       if (channels == 1 && (src_pitch & (texture_alignment - 1)) == 0) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
+-        float_c1_ref.normalized = false;
+-        float_c1_ref.filterMode = cudaFilterModeLinear;
+-        float_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-        float_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, float_c1_ref, src, desc, src_cols, src_rows,
+-                                (size_t)src_stride * sizeof(float));
++        code = createTexture2D<float>(src, src_cols, src_rows,
++            (size_t)src_stride * sizeof(float), cudaReadModeElementType, &src_tex);
+         if (code != cudaSuccess) {
+           LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+           return RC_DEVICE_RUNTIME_ERROR;
+         }
+
+-        resizeAreaTextureKernel<<<grid, block, 0, stream>>>(dst, dst_rows,
++        resizeAreaTextureKernel<<<grid, block, 0, stream>>>(src_tex, dst, dst_rows,
+             dst_cols, channels, dst_stride, col_scale, row_scale, inv_col_scale,
+             inv_row_scale);
++
++        destroyTexture2D(src_tex, stream);
+       }
+       else {
+         resizeAreaKernel2<<<grid, block, 0, stream>>>(src, src_rows, src_cols,
+diff --git a/src/ppl/cv/cuda/utility/texture.hpp b/src/ppl/cv/cuda/utility/texture.hpp
+new file mode 100644
+index 0000000..39ddba1
+--- /dev/null
++++ b/src/ppl/cv/cuda/utility/texture.hpp
+@@ -0,0 +1,74 @@
++/**
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements. See the NOTICE file distributed with this
++ * work for additional information regarding copyright ownership. The ASF
++ * licenses this file to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the
++ * License. You may obtain a copy of the License at
++ * http://www.apache.org/licenses/LICENSE-2.0.
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ */
++
++#ifndef _ST_HPC_PPL_CV_CUDA_UTILITY_TEXTURE_HPP_
++#define _ST_HPC_PPL_CV_CUDA_UTILITY_TEXTURE_HPP_
++
++#include <cstring>
++
++#include "cuda_runtime.h"
++
++namespace ppl {
++namespace cv {
++namespace cuda {
++
++/*
++ * Texture objects replace the texture references that CUDA 12 removed. The
++ * settings match the old references: unnormalized coordinates, bilinear
++ * filtering and clamped addressing over a pitched 2D image whose elements
++ * have type T.
++ */
++template <typename T>
++inline cudaError_t createTexture2D(const void* src, int cols, int rows,
++                                   size_t pitch, cudaTextureReadMode read_mode,
++                                   cudaTextureObject_t* texture) {
++  cudaResourceDesc resource;
++  memset(&resource, 0, sizeof(resource));
++  resource.resType = cudaResourceTypePitch2D;
++  resource.res.pitch2D.devPtr = const_cast<void*>(src);
++  resource.res.pitch2D.desc = cudaCreateChannelDesc<T>();
++  resource.res.pitch2D.width = cols;
++  resource.res.pitch2D.height = rows;
++  resource.res.pitch2D.pitchInBytes = pitch;
++
++  cudaTextureDesc description;
++  memset(&description, 0, sizeof(description));
++  description.addressMode[0] = cudaAddressModeClamp;
++  description.addressMode[1] = cudaAddressModeClamp;
++  description.filterMode = cudaFilterModeLinear;
++  description.readMode = read_mode;
++  description.normalizedCoords = 0;
++
++  *texture = 0;
++  return cudaCreateTextureObject(texture, &resource, &description, nullptr);
++}
++
++/*
++ * A texture object must outlive the kernels that read it, so wait for the
++ * stream before destroying it.
++ */
++inline cudaError_t destroyTexture2D(cudaTextureObject_t texture,
++                                    cudaStream_t stream) {
++  cudaError_t code = cudaStreamSynchronize(stream);
++  cudaError_t destroy_code = cudaDestroyTextureObject(texture);
++  return code != cudaSuccess ? code : destroy_code;
++}
++
++}  // namespace cuda
++}  // namespace cv
++}  // namespace ppl
++
++#endif  // _ST_HPC_PPL_CV_CUDA_UTILITY_TEXTURE_HPP_
+diff --git a/src/ppl/cv/cuda/warp.hpp b/src/ppl/cv/cuda/warp.hpp
+index 273bb03..d8150db 100644
+--- a/src/ppl/cv/cuda/warp.hpp
++++ b/src/ppl/cv/cuda/warp.hpp
+@@ -14,6 +14,7 @@
+  * under the License.
+  */
+
++#include "utility/texture.hpp"
+ #include "utility/utility.hpp"
+
+ namespace ppl {
+@@ -22,18 +23,9 @@ namespace cuda {
+
+ #define TEXTURE_ALIGNMENT 32
+
+-static texture<uchar, cudaTextureType2D,
+-               cudaReadModeNormalizedFloat> uchar_c1_ref;
+-static texture<uchar4, cudaTextureType2D,
+-               cudaReadModeNormalizedFloat> uchar_c4_ref;
+-static texture<float, cudaTextureType2D,
+-               cudaReadModeElementType> float_c1_ref;
+-static texture<float4, cudaTextureType2D,
+-               cudaReadModeElementType> float_c4_ref;
+-
+ template <typename Transform>
+ __global__
+-void warpLinearTexKernel(const uchar* src, int src_rows, int src_cols,
++void warpLinearTexKernel(cudaTextureObject_t src_tex, const uchar* src, int src_rows, int src_cols,
+                          int channels, int src_stride, Transform transform,
+                          uchar* dst, int dst_rows, int dst_cols, int dst_stride,
+                          BorderType border_type, uchar border_value) {
+@@ -66,7 +58,7 @@ void warpLinearTexKernel(const uchar* src, int src_rows, int src_cols,
+
+     if (channels == 1) {
+       if (flag0 && flag1 && flag2 && flag3) {
+-        float value = tex2D(uchar_c1_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++        float value = tex2D<float>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+         value *= 255.0f;
+
+         uchar* output = (uchar*)(dst + element_y * dst_stride);
+@@ -96,7 +88,7 @@ void warpLinearTexKernel(const uchar* src, int src_rows, int src_cols,
+     }
+     else {  // channels == 4
+       if (flag0 && flag1 && flag2 && flag3) {
+-        float4 value = tex2D(uchar_c4_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++        float4 value = tex2D<float4>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+         value.x *= 255.0f;
+         value.y *= 255.0f;
+         value.z *= 255.0f;
+@@ -132,14 +124,14 @@ void warpLinearTexKernel(const uchar* src, int src_rows, int src_cols,
+   }
+   else if (border_type == BORDER_REPLICATE) {
+     if (channels == 1) {
+-      float value = tex2D(uchar_c1_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++      float value = tex2D<float>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+       value *= 255.0f;
+
+       uchar* output = (uchar*)(dst + element_y * dst_stride);
+       output[element_x] = saturateCast(value);
+     }
+     else {  // channels == 4
+-      float4 value = tex2D(uchar_c4_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++      float4 value = tex2D<float4>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+       value.x *= 255.0f;
+       value.y *= 255.0f;
+       value.z *= 255.0f;
+@@ -155,7 +147,7 @@ void warpLinearTexKernel(const uchar* src, int src_rows, int src_cols,
+
+ template <typename Transform>
+ __global__
+-void warpLinearTexKernel(const float* src, int src_rows, int src_cols,
++void warpLinearTexKernel(cudaTextureObject_t src_tex, const float* src, int src_rows, int src_cols,
+                          int channels, int src_stride, Transform transform,
+                          float* dst, int dst_rows, int dst_cols, int dst_stride,
+                          BorderType border_type, float border_value) {
+@@ -188,7 +180,7 @@ void warpLinearTexKernel(const float* src, int src_rows, int src_cols,
+
+     if (channels == 1) {
+       if (flag0 && flag1 && flag2 && flag3) {
+-        float value = tex2D(float_c1_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++        float value = tex2D<float>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+
+         float* output = (float*)((uchar*)dst + element_y * dst_stride);
+         output[element_x] = value;
+@@ -217,7 +209,7 @@ void warpLinearTexKernel(const float* src, int src_rows, int src_cols,
+     }
+     else {  // channels == 4
+       if (flag0 && flag1 && flag2 && flag3) {
+-        float4 value = tex2D(float_c4_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++        float4 value = tex2D<float4>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+
+         float4* output = (float4*)((uchar*)dst + element_y * dst_stride);
+         output[element_x] = value;
+@@ -249,13 +241,13 @@ void warpLinearTexKernel(const float* src, int src_rows, int src_cols,
+   }
+   else if (border_type == BORDER_REPLICATE) {
+     if (channels == 1) {
+-      float value = tex2D(float_c1_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++      float value = tex2D<float>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+
+       float* output = (float*)((uchar*)dst + element_y * dst_stride);
+       output[element_x] = value;
+     }
+     else {  // channels == 4
+-      float4 value = tex2D(float_c4_ref, src_xy.x + 0.5f, src_xy.y + 0.5f);
++      float4 value = tex2D<float4>(src_tex, src_xy.x + 0.5f, src_xy.y + 0.5f);
+
+       float4* output = (float4*)((uchar*)dst + element_y * dst_stride);
+       output[element_x] = value;
+diff --git a/src/ppl/cv/cuda/warpaffine.cu b/src/ppl/cv/cuda/warpaffine.cu
+index bd11c07..81ead9a 100644
+--- a/src/ppl/cv/cuda/warpaffine.cu
++++ b/src/ppl/cv/cuda/warpaffine.cu
+@@ -75,43 +75,29 @@ RetCode warpAffine(const uchar* src, int src_rows, int src_cols, int channels,
+   grid.y  = divideUp(dst_rows, kBlockDimY0, kBlockShiftY0);
+
+   cudaError_t code;
++  cudaTextureObject_t src_tex = 0;
+   AffineTransform affine_transform(affine_matrix);
+
+   if (interpolation == INTERPOLATION_LINEAR) {
+     if (channels != 3 && (src_stride & (TEXTURE_ALIGNMENT - 1)) == 0) {
+       if (channels == 1) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar>();
+-        uchar_c1_ref.normalized = false;
+-        uchar_c1_ref.filterMode = cudaFilterModeLinear;
+-        uchar_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-        uchar_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, uchar_c1_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<uchar>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+       }
+       else {  // channels == 4
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
+-        uchar_c4_ref.normalized = false;
+-        uchar_c4_ref.filterMode = cudaFilterModeLinear;
+-        uchar_c4_ref.addressMode[0] = cudaAddressModeClamp;
+-        uchar_c4_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, uchar_c4_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<uchar4>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+       }
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      warpLinearTexKernel<AffineTransform><<<grid, block, 0, stream>>>(src,
++      warpLinearTexKernel<AffineTransform><<<grid, block, 0, stream>>>(src_tex, src,
+           src_rows, src_cols, channels, src_stride, affine_transform, dst,
+           dst_rows, dst_cols, dst_stride, border_type, border_value);
+
+-      if (channels == 1) {
+-        cudaUnbindTexture(uchar_c1_ref);
+-      }
+-      else {
+-        cudaUnbindTexture(uchar_c4_ref);
+-      }
++      destroyTexture2D(src_tex, stream);
+     }
+     else {
+       warpLinearKernel<AffineTransform><<<grid, block, 0, stream>>>(src,
+@@ -182,43 +168,29 @@ RetCode warpAffine(const float* src, int src_rows, int src_cols, int channels,
+   grid.y  = divideUp(dst_rows, kBlockDimY1, kBlockShiftY1);
+
+   cudaError_t code;
++  cudaTextureObject_t src_tex = 0;
+   AffineTransform affine_transform(affine_matrix);
+
+   if (interpolation == INTERPOLATION_LINEAR) {
+     if (channels != 3 && (src_stride & (TEXTURE_ALIGNMENT - 1)) == 0) {
+       if (channels == 1) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
+-        float_c1_ref.normalized = false;
+-        float_c1_ref.filterMode = cudaFilterModeLinear;
+-        float_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-        float_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, float_c1_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<float>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeElementType, &src_tex);
+       }
+       else {  // channels == 4
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<float4>();
+-        float_c4_ref.normalized = false;
+-        float_c4_ref.filterMode = cudaFilterModeLinear;
+-        float_c4_ref.addressMode[0] = cudaAddressModeClamp;
+-        float_c4_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, float_c4_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<float4>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeElementType, &src_tex);
+       }
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      warpLinearTexKernel<AffineTransform><<<grid, block, 0, stream>>>(src,
++      warpLinearTexKernel<AffineTransform><<<grid, block, 0, stream>>>(src_tex, src,
+           src_rows, src_cols, channels, src_stride, affine_transform, dst,
+           dst_rows, dst_cols, dst_stride, border_type, border_value);
+
+-      if (channels == 1) {
+-        cudaUnbindTexture(float_c1_ref);
+-      }
+-      else {
+-        cudaUnbindTexture(float_c4_ref);
+-      }
++      destroyTexture2D(src_tex, stream);
+     }
+     else {
+       warpLinearKernel<AffineTransform><<<grid, block, 0, stream>>>(src,
+diff --git a/src/ppl/cv/cuda/warpperspective.cu b/src/ppl/cv/cuda/warpperspective.cu
+index 9f021db..d5ff88e 100644
+--- a/src/ppl/cv/cuda/warpperspective.cu
++++ b/src/ppl/cv/cuda/warpperspective.cu
+@@ -83,43 +83,29 @@ RetCode warpPerspective(const uchar* src, int src_rows, int src_cols,
+   grid.y  = divideUp(dst_rows, kBlockDimY0, kBlockShiftY0);
+
+   cudaError_t code;
++  cudaTextureObject_t src_tex = 0;
+   PerspectiveTransform perspective_transform(affine_matrix);
+
+   if (interpolation == INTERPOLATION_LINEAR) {
+     if (channels != 3 && (src_stride & (TEXTURE_ALIGNMENT - 1)) == 0) {
+       if (channels == 1) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar>();
+-        uchar_c1_ref.normalized = false;
+-        uchar_c1_ref.filterMode = cudaFilterModeLinear;
+-        uchar_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-        uchar_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, uchar_c1_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<uchar>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+       }
+       else {  // channels == 4
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
+-        uchar_c4_ref.normalized = false;
+-        uchar_c4_ref.filterMode = cudaFilterModeLinear;
+-        uchar_c4_ref.addressMode[0] = cudaAddressModeClamp;
+-        uchar_c4_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, uchar_c4_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<uchar4>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeNormalizedFloat, &src_tex);
+       }
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      warpLinearTexKernel<PerspectiveTransform><<<grid, block, 0, stream>>>(src,
++      warpLinearTexKernel<PerspectiveTransform><<<grid, block, 0, stream>>>(src_tex, src,
+           src_rows, src_cols, channels, src_stride, perspective_transform, dst,
+           dst_rows, dst_cols, dst_stride, border_type, border_value);
+
+-      if (channels == 1) {
+-        cudaUnbindTexture(uchar_c1_ref);
+-      }
+-      else {
+-        cudaUnbindTexture(uchar_c4_ref);
+-      }
++      destroyTexture2D(src_tex, stream);
+     }
+     else {
+       warpLinearKernel<PerspectiveTransform><<<grid, block, 0, stream>>>(src,
+@@ -191,43 +177,29 @@ RetCode warpPerspective(const float* src, int src_rows, int src_cols,
+   grid.y  = divideUp(dst_rows, kBlockDimY1, kBlockShiftY1);
+
+   cudaError_t code;
++  cudaTextureObject_t src_tex = 0;
+   PerspectiveTransform perspective_transform(affine_matrix);
+
+   if (interpolation == INTERPOLATION_LINEAR) {
+     if (channels != 3 && (src_stride & (TEXTURE_ALIGNMENT - 1)) == 0) {
+       if (channels == 1) {
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
+-        float_c1_ref.normalized = false;
+-        float_c1_ref.filterMode = cudaFilterModeLinear;
+-        float_c1_ref.addressMode[0] = cudaAddressModeClamp;
+-        float_c1_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, float_c1_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<float>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeElementType, &src_tex);
+       }
+       else {  // channels == 4
+-        cudaChannelFormatDesc desc = cudaCreateChannelDesc<float4>();
+-        float_c4_ref.normalized = false;
+-        float_c4_ref.filterMode = cudaFilterModeLinear;
+-        float_c4_ref.addressMode[0] = cudaAddressModeClamp;
+-        float_c4_ref.addressMode[1] = cudaAddressModeClamp;
+-        code = cudaBindTexture2D(0, float_c4_ref, src, desc, src_cols, src_rows,
+-                                 (size_t)src_stride);
++        code = createTexture2D<float4>(src, src_cols, src_rows,
++            (size_t)src_stride, cudaReadModeElementType, &src_tex);
+       }
+       if (code != cudaSuccess) {
+         LOG(ERROR) << "CUDA texture error: " << cudaGetErrorString(code);
+         return RC_DEVICE_RUNTIME_ERROR;
+       }
+
+-      warpLinearTexKernel<PerspectiveTransform><<<grid, block, 0, stream>>>(src,
++      warpLinearTexKernel<PerspectiveTransform><<<grid, block, 0, stream>>>(src_tex, src,
+           src_rows, src_cols, channels, src_stride, perspective_transform, dst,
+           dst_rows, dst_cols, dst_stride, border_type, border_value);
+
+-      if (channels == 1) {
+-        cudaUnbindTexture(float_c1_ref);
+-      }
+-      else {
+-        cudaUnbindTexture(float_c4_ref);
+-      }
++      destroyTexture2D(src_tex, stream);
+     }
+     else {
+       warpLinearKernel<PerspectiveTransform><<<grid, block, 0, stream>>>(src,
