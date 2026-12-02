@@ -274,3 +274,27 @@ def test_tensorrt_cuda_graph(tmp_path):
     out1 = graph({'input': x1})['output']
     graph({'input': torch.rand(1, 3, 8, 8, device='cuda')})
     assert torch.equal(out1, plain({'input': x1})['output'])
+
+
+def test_tensorrt_timing_cache(tmp_path):
+    check_backend(Backend.TENSORRT, True)
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA is not available.')
+    from mmdeploy.backend.tensorrt import TRTWrapper, from_onnx
+    shapes = {
+        'input': {
+            'min_shape': [1, 3, 8, 8],
+            'opt_shape': [1, 3, 8, 8],
+            'max_shape': [1, 3, 8, 8]
+        }
+    }
+    cache = str(tmp_path / 'trt.cache')
+    x = test_img.cuda()
+    outputs = []
+    for i in range(2):
+        prefix = str(tmp_path / f'model{i}')
+        from_onnx(onnx_file, prefix, shapes, timing_cache=cache)
+        # the first build writes the cache, the second reads it
+        assert osp.getsize(cache) > 0
+        outputs.append(TRTWrapper(prefix + '.engine')({'input': x})['output'])
+    assert torch.equal(outputs[0], outputs[1])

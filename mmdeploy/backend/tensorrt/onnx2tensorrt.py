@@ -86,4 +86,5 @@ def onnx2tensorrt(work_dir: str,
         int8_param=int8_param,
         max_workspace_size=final_params.get('max_workspace_size', 0),
         device_id=device_id,
-        fp16_config=final_params.get('fp16_config', None))
+        fp16_config=final_params.get('fp16_config', None),
+        timing_cache=final_params.get('timing_cache', None))

@@ -122,6 +122,13 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
         device_id (int): Choice the device to create engine. Defaults to `0`.
         log_level (trt.Logger.Severity): The log level of TensorRT. Defaults to
             `trt.Logger.ERROR`.
+        timing_cache (str, optional): A TensorRT timing cache file, passed as
+            keyword argument. The builder reads the kernel timings in it
+            instead of measuring them again, and writes the file back with
+            the timings it measured. Rebuilding an engine with the cache
+            takes a fraction of the time and picks the same kernels.
+            The file is created if it does not exist. Defaults to None (no
+            cache).
 
     Returns:
         tensorrt.ICudaEngine: The TensorRT engine created from onnx_model.
@@ -151,7 +158,6 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
             torch.cuda.set_device(device_id)
 
     if device_id != 0:
-        import os
         old_cuda_device = os.environ.get('CUDA_DEVICE', None)
         os.environ['CUDA_DEVICE'] = str(device_id)
         if old_cuda_device is not None:
@@ -229,6 +235,25 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
                 1 << int(trt.TacticSource.CUBLAS_LT))
             config.set_tactic_sources(tactic_source)
 
+    timing_cache_file = kwargs.get('timing_cache', None)
+    timing_cache = None
+    if timing_cache_file is not None:
+        data = b''
+        if os.path.exists(timing_cache_file):
+            with open(timing_cache_file, 'rb') as f:
+                data = f.read()
+        timing_cache = config.create_timing_cache(data)
+        # a cache from another GPU or TensorRT version is refused (and the
+        # timings are measured again) instead of being used
+        if config.set_timing_cache(timing_cache, ignore_mismatch=False):
+            logger.info(f'TensorRT timing cache: {timing_cache_file}')
+        else:
+            logger.warning(f'TensorRT refused the timing cache '
+                           f'{timing_cache_file} (another GPU or TensorRT '
+                           'version?); measuring the timings again.')
+            timing_cache = config.create_timing_cache(b'')
+            config.set_timing_cache(timing_cache, ignore_mismatch=False)
+
     profile = builder.create_optimization_profile()
 
     for input_name, param in input_shapes.items():
@@ -270,6 +295,10 @@ def from_onnx(onnx_model: Union[str, onnx.ModelProto],
         engine = builder.build_engine(network, config)
 
     assert engine is not None, 'Failed to create TensorRT engine'
+
+    if timing_cache is not None:
+        with open(timing_cache_file, 'wb') as f:
+            f.write(memoryview(config.get_timing_cache().serialize()))
 
     save(engine, output_file_prefix + '.engine')
     return engine
