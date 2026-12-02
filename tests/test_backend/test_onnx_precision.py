@@ -354,6 +354,65 @@ def test_convert_onnx_to_fp16_custom_op_then_cast(tmp_path):
     onnx.checker.check_model(model)
 
 
+def test_convert_onnx_to_fp16_custom_op_output(tmp_path):
+    # tests/test_ops on TensorRT FP16: the weights of a plugin are also graph
+    # inputs (keep_initializers_as_inputs) and the plugin writes the output.
+    # The weights must stay FP32 like the activations, and the output FP32.
+    w = np.ones((4, 3, 3, 3), dtype=np.float32)
+    nodes = [
+        helper.make_node(
+            'MyOp', ['input', 'w'], ['output'],
+            domain='mmdeploy',
+            name='my_op'),
+        helper.make_node('Relu', ['output'], ['relu']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'custom_output', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 3, 8, 8]),
+            helper.make_tensor_value_info('w', TensorProto.FLOAT, [4, 3, 3, 3])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 4, 6, 6]),
+            helper.make_tensor_value_info('relu', TensorProto.FLOAT,
+                                          [1, 4, 6, 6])
+        ],
+        initializer=[numpy_helper.from_array(w, 'w')])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    path = str(tmp_path / 'custom_output.onnx')
+    onnx.save(model, path)
+    model = onnx_precision.convert_onnx_to_fp16(path)
+    assert [i.name for i in model.graph.input] == ['input']
+    assert [i.data_type
+            for i in model.graph.initializer] == [TensorProto.FLOAT]
+    for value in model.graph.output:
+        assert value.type.tensor_type.elem_type == TensorProto.FLOAT
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.value_info) + list(model.graph.input) +
+        list(model.graph.output)
+    }
+    producers = {o: n for n in model.graph.node for o in n.output}
+    custom = [n for n in model.graph.node if n.op_type == 'MyOp'][0]
+    assert all(
+        types.get(i, TensorProto.FLOAT) == TensorProto.FLOAT
+        for i in custom.input)
+    cast = producers['output']
+    assert cast.op_type == 'Cast' and cast.attribute[0].i == TensorProto.FLOAT
+    # Relu is converted and reads the output through a Cast to FP16
+    relu = [n for n in model.graph.node if n.op_type == 'Relu'][0]
+    src = producers[relu.input[0]]
+    assert src.op_type == 'Cast' and src.attribute[0].i == TensorProto.FLOAT16
+    onnx.checker.check_model(model)
+
+
 def test_get_few_channel_convs(tmp_path):
     model = onnx_precision.name_unnamed_nodes(onnx.load(_make_model(tmp_path)))
     # the only Conv reads the 3-channel input

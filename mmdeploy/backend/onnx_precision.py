@@ -164,7 +164,11 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
     """
     from onnxconverter_common import float16
 
-    model = name_unnamed_nodes(_load(model))
+    model = _remove_initializer_inputs(name_unnamed_nodes(_load(model)))
+    output_types = {
+        out.name: out.type.tensor_type.elem_type
+        for out in model.graph.output
+    }
     node_block_list = list(node_block_list or [])
     if block_custom_ops:
         node_block_list += get_custom_op_nodes(model)
@@ -183,7 +187,60 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
     model = _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
     model = _fix_output_consumers(model, set(op_block_list),
                                   set(node_block_list))
+    if keep_io_types:
+        model = _fix_output_types(model, output_types)
     return _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+
+
+def _remove_initializer_inputs(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Remove the initializers from the graph inputs.
+
+    The TorchScript exporter with ``keep_initializers_as_inputs=True`` (as in
+    MMDeploy's op tests) lists the weights as graph inputs too. onnxconverter-
+    common then converts the initializers to FP16 but treats them as FP32
+    inputs, so a blocked node (a TensorRT plugin) that reads them gets FP16
+    weights with FP32 activations, and TensorRT finds no format for it. Nothing
+    feeds these inputs, so they are plain weights.
+    """
+    inits = set(init.name for init in model.graph.initializer)
+    inputs = [i for i in model.graph.input if i.name not in inits]
+    if len(inputs) != len(model.graph.input):
+        del model.graph.input[:]
+        model.graph.input.extend(inputs)
+    return model
+
+
+def _fix_output_types(model: onnx.ModelProto,
+                      output_types: Dict[str, int]) -> onnx.ModelProto:
+    """Keep the FP32 graph outputs that a blocked node writes in FP32.
+
+    With ``keep_io_types``, when a blocked node (e.g. a TensorRT plugin) writes
+    a graph output, onnxconverter-common leaves a ``Cast(to=FLOAT16)`` between
+    the node and the output and declares the output FP16. Make that Cast cast
+    to FP32, so the output keeps its type.
+    """
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.value_info) + list(model.graph.input)
+    }
+    producers = {o: n for n in model.graph.node for o in n.output}
+    FLOAT, FLOAT16 = onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16
+    for out in model.graph.output:
+        if output_types.get(out.name) != FLOAT or \
+                out.type.tensor_type.elem_type != FLOAT16:
+            continue
+        cast = producers.get(out.name)
+        if cast is None or cast.op_type != 'Cast' or \
+                types.get(cast.input[0]) != FLOAT:
+            continue
+        for attr in cast.attribute:
+            if attr.name == 'to':
+                attr.i = FLOAT
+        out.type.tensor_type.elem_type = FLOAT
+        for value in model.graph.value_info:
+            if value.name == out.name:
+                value.type.tensor_type.elem_type = FLOAT
+    return model
 
 
 def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
@@ -209,6 +266,9 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
     fp32_outputs = set(
         out for node in model.graph.node if blocked(node)
         for out in node.output if types.get(out) == FLOAT)
+    # FP32 graph outputs (see _fix_output_types) read inside the graph
+    fp32_outputs |= set(out.name for out in model.graph.output
+                        if out.type.tensor_type.elem_type == FLOAT)
     # inputs that stay FP32 in a converted model (Resize roi and scales)
     fp32_inputs = {'Resize': (1, 2), 'Upsample': (1, )}
     nodes, casts = [], {}
