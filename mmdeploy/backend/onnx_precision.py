@@ -96,7 +96,42 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         disable_shape_infer=disable_shape_infer,
         op_block_list=list(op_block_list),
         node_block_list=node_block_list or None)
-    return _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
+    model = _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
+    return _fix_output_consumers(model, set(op_block_list),
+                                 set(node_block_list))
+
+
+def _fix_output_consumers(model: onnx.ModelProto, op_block_list: set,
+                          node_block_list: set) -> onnx.ModelProto:
+    """Feed FP16 to the converted nodes that read a graph output.
+
+    With ``keep_io_types`` onnxconverter-common renames the producer of an
+    output and adds a ``Cast(to=FLOAT)`` that writes the output, but nodes
+    inside the graph that also read the output keep reading the FP32 tensor
+    while their own outputs are declared FP16, and ONNX Runtime refuses to load
+    the model. Mask R-CNN's mask head slices ``dets``. Point those nodes to the
+    FP16 tensor before the Cast; blocked (FP32) nodes keep the output.
+    """
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(model.graph.value_info) + list(model.graph.output)
+    }
+    producers = {o: n for n in model.graph.node for o in n.output}
+    fp16_source = {}
+    for out in model.graph.output:
+        cast = producers.get(out.name)
+        if cast is None or cast.op_type != 'Cast' or \
+                out.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+            continue
+        if types.get(cast.input[0]) == onnx.TensorProto.FLOAT16:
+            fp16_source[out.name] = cast.input[0]
+    for node in model.graph.node:
+        if node.op_type in op_block_list or node.name in node_block_list:
+            continue
+        for idx, name in enumerate(node.input):
+            if name in fp16_source and producers.get(name) is not node:
+                node.input[idx] = fp16_source[name]
+    return model
 
 
 def _fix_cast_to_float(model: onnx.ModelProto, op_block_list: set,
