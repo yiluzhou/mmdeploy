@@ -268,8 +268,14 @@ void CudaPlatformImpl::PerDeviceData::init() {
 CudaPlatformImpl::CudaPlatformImpl() {
   int count{};
   if (auto err = cudaGetDeviceCount(&count); err != cudaSuccess) {
-    MMDEPLOY_ERROR("error getting device count: {}", cudaGetErrorString(err));
-    throw_exception(eFail);
+    if (err != cudaErrorNoDevice && err != cudaErrorInsufficientDriver) {
+      MMDEPLOY_ERROR("error getting device count: {}", cudaGetErrorString(err));
+      throw_exception(eFail);
+    }
+    // no GPU visible: the platform has no devices and "cpu" still works
+    MMDEPLOY_WARN("no CUDA device: {}", cudaGetErrorString(err));
+    (void)cudaGetLastError();
+    count = 0;
   }
   per_device_data_storage_.reserve(count);
   per_device_data_.reserve(count);
