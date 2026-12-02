@@ -4,6 +4,11 @@
 
 ### Install TensorRT
 
+On the `modernize-2026` branch, install TensorRT 11.5 with
+`pip install tensorrt-cu13==11.5.0.63` and get the headers with
+`tools/scripts/get_backend_sdks.sh trt`, as described in
+[Python 3.13+ and PyTorch 2.10+](../get_started.md#python-313-and-pytorch-210-modernize-2026-branch).
+
 Please install TensorRT 8 follow [install-guide](https://docs.nvidia.com/deeplearning/tensorrt/install-guide/index.html#installing).
 
 **Note**:
@@ -43,6 +48,39 @@ If you haven't installed TensorRT in the default path, Please add `-DTENSORRT_DI
 ## Convert model
 
 Please follow the tutorial in [How to convert model](../02-how-to-run/convert_model.md). **Note** that the device must be `cuda` device.
+
+### FP16 and INT8 with TensorRT 11
+
+TensorRT 11 builds only strongly typed networks: the `FP16` and `INT8`
+builder flags and the INT8 calibrators are gone, and every layer runs in the
+type its ONNX tensors have. On the `modernize-2026` branch MMDeploy therefore
+writes the precision into the ONNX model before building; the deploy configs
+are unchanged:
+
+- `fp16_mode=True` converts the model to FP16 as the
+  [ONNX Runtime FP16](onnxruntime.md#fp16) path does (inputs, outputs, custom
+  operators and the variance of normalization layers stay FP32). Its options
+  go into `common_config=dict(fp16_config=dict(...))`.
+
+- `int8_mode=True` quantizes the model to Quantize/DequantizeLinear pairs with
+  `onnxruntime.quantization` (symmetric INT8 activations and weights,
+  per-channel weights, MinMax) on the calibration data of `calib_config`, the
+  same data the INT8 calibrator used before. Only Conv, ConvTranspose, MatMul
+  and Gemm are quantized: TensorRT 11 rejects the quantized constants of
+  decomposed LayerNorm (ConvNeXt, Swin, DeiT) that quantizing every op type
+  produces. Biases stay FP32 (TensorRT fuses them), and convolutions with at
+  most 4 input channels (the stem on the image) stay FP32, as TensorRT 11 has
+  no INT8 kernel for them. Override the options with
+  `common_config=dict(int8_param=dict(quant_config=dict(...)))`; they are
+  those of [ONNX Runtime INT8](onnxruntime.md#int8). Layers that are not
+  quantized run in FP32; `fp16_mode` is ignored with `int8_mode`.
+
+  Imagenette top-1 with TensorRT INT8 (FP32 in brackets): ResNet-50 85.2
+  (86.1), ConvNeXt-T 87.4 (89.1), Swin-T 85.4 (86.9), DeiT-S 86.1 (87.4),
+  MobileNetV3-L 82.3 (88.2), EfficientNet-B0 34.2 (85.8). Check the accuracy
+  of your model before using INT8; FP16 loses almost none.
+
+With TensorRT 8 to 10 the builder flags are used as before.
 
 ### Int8 Support
 
