@@ -43,6 +43,11 @@ if (MSVC)
 endif ()
 
 # nvcc compiler settings
+if (NOT DEFINED CUDA_TOOLKIT_ROOT_DIR AND DEFINED ENV{CUDA_HOME})
+    # Otherwise FindCUDA may pick the toolkit's targets/<arch> directory, as in
+    # Conda's CUDA toolkit, whose nvcc there does not find the CUDA headers.
+    set(CUDA_TOOLKIT_ROOT_DIR "$ENV{CUDA_HOME}" CACHE PATH "CUDA toolkit root")
+endif ()
 find_package(CUDA REQUIRED)
 
 if (MSVC)

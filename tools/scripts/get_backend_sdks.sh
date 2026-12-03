@@ -128,6 +128,7 @@ get_pplcv() {
             -DPPLCV_USE_CUDA=ON -DPPLCV_BUILD_TESTS=OFF -DPPLCV_BUILD_BENCHMARK=OFF \
             -DCMAKE_CXX_STANDARD=17 -DCMAKE_CUDA_STANDARD=17 \
             ${PPLCV_CUDA_ARCHS:+"-DPPLCV_CUDA_ARCHS=$PPLCV_CUDA_ARCHS"} \
+            ${CUDA_HOME:+"-DCUDA_TOOLKIT_ROOT_DIR=$CUDA_HOME"} \
             -DCMAKE_INSTALL_PREFIX="$dir"
         cmake --build "$tmp/build" -j "${MAX_JOBS:-$(nproc)}"
         cmake --install "$tmp/build"
