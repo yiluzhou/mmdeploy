@@ -59,8 +59,14 @@ RUN export PPLCV_CUDA_ARCHS="$(echo "$TORCH_CUDA_ARCH_LIST" | sed 's/+PTX//g; s/
     PREFIX=/opt/backend_sdks TRT_INCLUDE=/usr/include/x86_64-linux-gnu \
         bash tools/scripts/get_backend_sdks.sh ort-gpu trt cudnn pplcv
 
-# Custom operators of ONNX Runtime and TensorRT, and the SDK
-RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+# Custom operators of ONNX Runtime and TensorRT, and the SDK.
+# The SDK calls the CUDA driver API, and the driver (libcuda.so.1) is only mounted when a
+# container runs with --gpus, so the demos link against the toolkit's stub; the stub is
+# visible to the linker only, never at run time.
+RUN mkdir -p /tmp/cuda-stub && \
+    ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stub/libcuda.so.1 && \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/tmp/cuda-stub" \
         -DCMAKE_CUDA_ARCHITECTURES="$(echo "$TORCH_CUDA_ARCH_LIST" | sed 's/+PTX//g; s/\.//g; s/ /;/g')" \
         -DMMDEPLOY_TARGET_DEVICES="cpu;cuda" -DMMDEPLOY_TARGET_BACKENDS="ort;trt" \
         -DONNXRUNTIME_DIR=${ONNXRUNTIME_DIR} -DTENSORRT_DIR=${TENSORRT_DIR} \
