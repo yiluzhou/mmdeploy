@@ -120,7 +120,7 @@ conda create --name mmdeploy python=3.13 -y
 conda activate mmdeploy
 
 # a CUDA 13 toolkit (nvcc, cuBLAS) and the OpenCV C++ library
-conda install -y -c conda-forge cuda-toolkit=13.4 libopencv
+conda install -y -c conda-forge --override-channels cuda-toolkit=13.4 libopencv
 export CUDA_HOME=$CONDA_PREFIX
 
 pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu134
@@ -139,7 +139,10 @@ pip install onnx==1.23.2 onnxruntime-gpu==1.32.0 onnxconverter-common==1.16.0 \
     tensorrt-cu13==11.5.0.63 h5py
 ```
 
-The PyTorch check should print `2.15.0+cu134 13.4 True`. To use a CUDA
+The PyTorch check should print `2.15.0+cu134 13.4 True`. `--override-channels`
+keeps Conda from taking OpenCV from its `defaults` channel, whose package
+also installs OpenCV's Python module as a Conda package, which pip then
+cannot update (`uninstall-no-record-file`). To use a CUDA
 toolkit installed on the system instead of Conda's, leave `cuda-toolkit` out
 of the `conda install` line, set `CUDA_HOME` to it (for example
 `/usr/local/cuda-13.4`) and add `$CUDA_HOME/bin` to `PATH`. The toolkit's
@@ -230,7 +233,7 @@ ppl.cv are not needed. Then [check the installation](#check-the-installation).
 
 No GPU, CUDA toolkit or NVIDIA driver is needed; models run with ONNX Runtime
 on the CPU. With the tools of [Before you start](#before-you-start) (Conda
-can provide OpenCV: `conda install -c conda-forge libopencv`):
+can provide OpenCV: `conda install -c conda-forge --override-channels libopencv`):
 
 ```shell
 conda create --name mmdeploy-cpu python=3.13 -y   # or: uv venv --python 3.13
