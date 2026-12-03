@@ -15,7 +15,11 @@ FORK=${FORK:-https://github.com/yiluzhou}
 BRANCH=${BRANCH:-modernize-2026}
 
 python -m pip install -U pip setuptools wheel ninja cmake numpy packaging \
-    cython opencv-python-headless
+    cython
+# Any OpenCV Python module will do. Conda's OpenCV may already have installed
+# one as a Conda package, which pip cannot replace (uninstall-no-record-file).
+python -c "import cv2" 2>/dev/null || \
+    python -m pip install opencv-python-headless
 python -m pip install "mmengine @ git+${FORK}/mmengine.git@${BRANCH}"
 python -m pip install --no-build-isolation -v \
     "mmcv @ git+${FORK}/mmcv.git@${BRANCH}"

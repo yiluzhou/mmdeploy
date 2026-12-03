@@ -140,9 +140,11 @@ pip install onnx==1.23.2 onnxruntime-gpu==1.32.0 onnxconverter-common==1.16.0 \
 ```
 
 The PyTorch check should print `2.15.0+cu134 13.4 True`. `--override-channels`
-keeps Conda from taking OpenCV from its `defaults` channel, whose package
-also installs OpenCV's Python module as a Conda package, which pip then
-cannot update (`uninstall-no-record-file`). To use a CUDA
+keeps Conda from mixing packages of its `defaults` channel into the
+environment. Depending on the solve, Conda's OpenCV also installs OpenCV's
+Python module as a Conda package; `install_openmmlab.sh` then uses it instead
+of installing `opencv-python-headless` with pip, which cannot replace a Conda
+package (`uninstall-no-record-file`). To use a CUDA
 toolkit installed on the system instead of Conda's, leave `cuda-toolkit` out
 of the `conda install` line, set `CUDA_HOME` to it (for example
 `/usr/local/cuda-13.4`) and add `$CUDA_HOME/bin` to `PATH`. The toolkit's
