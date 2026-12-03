@@ -54,7 +54,10 @@ get_ort() {  # nuget id, sha256, target folder
         echo "$2  $tmp/ort.nupkg" | sha256sum -c -
         unzip -q "$tmp/ort.nupkg" -d "$tmp/pkg"
         mkdir -p "$dir/lib"
-        cp -r "$tmp/pkg/build/native/include" "$dir/"
+        # the GPU package has its headers in buildTransitive/ only
+        local inc=$tmp/pkg/build/native/include
+        [ -f "$inc/onnxruntime_cxx_api.h" ] || inc=$tmp/pkg/buildTransitive/native/include
+        cp -r "$inc" "$dir/"
         cp "$tmp/pkg/runtimes/linux-x64/native/"*.so "$dir/lib/"
         (cd "$dir/lib" && mv libonnxruntime.so "libonnxruntime.so.$ORT_VERSION" &&
             ln -s "libonnxruntime.so.$ORT_VERSION" libonnxruntime.so.1 &&
