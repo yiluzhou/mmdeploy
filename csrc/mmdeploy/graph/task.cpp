@@ -97,7 +97,9 @@ Result<unique_ptr<Node>> TaskBuilder::BuildImpl() {
     return std::move(task);
   } catch (const std::exception& e) {
     MMDEPLOY_ERROR("error parsing config: {}", config_);
-    return nullptr;
+    // a failure, not an empty task: the pipeline must not be created (an empty task crashed
+    // the process at the first inference)
+    return Status(eFail);
   }
 }
 

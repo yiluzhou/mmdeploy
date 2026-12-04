@@ -119,3 +119,62 @@ def test_build_classification_model():
         classifier = build_classification_model([''], model_cfg, deploy_cfg,
                                                 'cpu')
         assert isinstance(classifier, End2EndModel)
+
+
+def test_sdk_end2end_model(tmp_path, monkeypatch):
+    """The SDK model gives a score per class although the SDK classifier
+    returns only the top-k classes of pipeline.json."""
+    import json
+    import os
+    import os.path as osp
+
+    from mmdeploy.codebase.base import BaseBackendModel
+    from mmdeploy.codebase.mmpretrain.deploy.classification_model import \
+        SDKEnd2EndModel
+    model_cfg = Config.fromfile(MODEL_CFG_PATH)
+    num_classes = model_cfg.model.head.num_classes
+    pipeline = dict(
+        pipeline=dict(tasks=[
+            dict(name='Preprocess', type='Task'),
+            dict(name='postprocess', type='Task', params=dict(topk=1))
+        ]))
+    (tmp_path / 'pipeline.json').write_text(json.dumps(pipeline))
+    (tmp_path / 'end2end.onnx').write_bytes(b'')
+
+    class FakeSDK:
+        """Returns (label, score) pairs, best first, as the SDK does."""
+
+        def __init__(self, model_file):
+            with open(osp.join(model_file, 'pipeline.json')) as f:
+                tasks = json.load(f)['pipeline']['tasks']
+            self.topk = tasks[-1]['params']['topk']
+            self.files = sorted(os.listdir(model_file))
+
+        def invoke(self, img):
+            scores = np.linspace(0.1, 0.9, num_classes)[::-1]
+            labels = np.roll(np.arange(num_classes), 3)
+            return [(int(labels[i]), float(scores[i]))
+                    for i in range(self.topk)]
+
+    monkeypatch.setattr(
+        BaseBackendModel, '_build_wrapper',
+        staticmethod(
+            lambda backend, backend_files, **kw: FakeSDK(backend_files[0])))
+    model = SDKEnd2EndModel(
+        Backend.SDK, [str(tmp_path)],
+        device='cpu',
+        model_cfg=model_cfg,
+        deploy_cfg=Config(dict(backend_config=dict(type='sdk'))))
+    # loaded with every class; the user's folder is unchanged
+    assert model.wrapper.topk == num_classes
+    assert model.wrapper.files == ['end2end.onnx', 'pipeline.json']
+    assert json.loads((tmp_path / 'pipeline.json').read_text()) == pipeline
+
+    results = model.forward([torch.zeros(3, IMAGE_SIZE, IMAGE_SIZE)])
+    labels = np.roll(np.arange(num_classes), 3)
+    assert int(results[0].pred_label) == labels[0]
+    score = results[0].pred_score
+    assert score.shape == (num_classes, )
+    # the same ranking as the SDK
+    assert torch.equal(
+        score.argsort(descending=True), torch.from_numpy(labels))

@@ -87,6 +87,9 @@ class LinearClsHead : public MMClassification {
 MMDEPLOY_REGISTER_CODEBASE_COMPONENT(MMClassification, LinearClsHead);
 using ConformerHead = LinearClsHead;
 MMDEPLOY_REGISTER_CODEBASE_COMPONENT(MMClassification, ConformerHead);
+// The exported model ends with the head and a softmax, as for LinearClsHead
+using VisionTransformerClsHead = LinearClsHead;
+MMDEPLOY_REGISTER_CODEBASE_COMPONENT(MMClassification, VisionTransformerClsHead);
 
 class CropBox {
  public:

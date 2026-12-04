@@ -56,10 +56,10 @@ std::tuple<Value, Value> ProcessBboxes(const Value& det_val, const Value& data,
   Value track_ids_array;
   // attach bboxes to image data
   for (auto& bbox : bboxes) {
-    cv::Rect rect(cv::Rect2f(cv::Point2f(bbox[0], bbox[1]), cv::Point2f(bbox[2], bbox[3])));
+    // x, y, w, h in float, as MMPose's bbox_xyxy2cs (no rounding to whole pixels)
     bbox_array.push_back({
-        {"img", data["img"]},                                 // img
-        {"bbox", {rect.x, rect.y, rect.width, rect.height}},  // bbox
+        {"img", data["img"]},                                                // img
+        {"bbox", {bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]}},  // bbox
     });
   }
 

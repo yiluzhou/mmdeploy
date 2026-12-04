@@ -129,11 +129,33 @@ class End2EndModel(BaseBackendModel):
 
 @__BACKEND_MODEL.register_module('sdk')
 class SDKEnd2EndModel(End2EndModel):
-    """SDK inference class, converts SDK output to mmpretrain format."""
+    """SDK inference class, converts SDK output to mmpretrain format.
 
-    def __init__(self, *arg, **kwargs):
+    The SDK classifier returns only the ``topk`` classes of ``pipeline.json``
+    (often 1). To give the metrics a score for every class, the model is loaded
+    with ``topk`` set to the number of classes of the model config (from a
+    temporary folder that links the converted files); the scores are put at
+    their class indices.
+    """
+
+    def __init__(self,
+                 backend: Backend,
+                 backend_files: Sequence[str],
+                 device: str,
+                 model_cfg: Union[str, Config] = None,
+                 **kwargs):
         kwargs['data_preprocessor'] = None
-        super().__init__(*arg, **kwargs)
+        num_classes = _num_classes(model_cfg)
+        backend_files = list(backend_files)
+        tmp_dir = None
+        if num_classes:
+            tmp_dir = _with_topk(backend_files[0], num_classes)
+            if tmp_dir is not None:
+                backend_files[0] = tmp_dir.name
+        super().__init__(
+            backend, backend_files, device, model_cfg=model_cfg, **kwargs)
+        self._tmp_dir = tmp_dir  # removed with the model
+        self.num_classes = num_classes
 
     def forward(self,
                 inputs: Sequence[torch.Tensor],
@@ -154,19 +176,83 @@ class SDKEnd2EndModel(End2EndModel):
         Returns:
             list: A list contains predictions.
         """
-        cls_score = []
-        for input in inputs:
-            pred = self.wrapper.invoke(
-                input.permute(1, 2, 0).contiguous().detach().cpu().numpy())
-            pred = np.array(pred, dtype=np.float32)
-            pred = pred[np.argsort(pred[:, 0])][np.newaxis, :, 1]
-            cls_score.append(torch.from_numpy(pred).to(self.device))
-
-        cls_score = torch.cat(cls_score, 0)
+        preds = [
+            np.asarray(
+                self.wrapper.invoke(
+                    input.permute(1, 2,
+                                  0).contiguous().detach().cpu().numpy()),
+                dtype=np.float32).reshape(-1, 2) for input in inputs
+        ]
+        num_classes = self.num_classes or int(
+            max(p[:, 0].max() for p in preds)) + 1
+        cls_score = [
+            torch.from_numpy(_score_vector(p, num_classes)).to(self.device)
+            for p in preds
+        ]
+        cls_score = torch.stack(cls_score, 0)
         from mmpretrain.models.heads.cls_head import ClsHead
         predict = ClsHead._get_predictions(
             None, cls_score, data_samples=data_samples)
         return predict
+
+
+def _num_classes(model_cfg) -> Optional[int]:
+    """Number of classes of the model config's head, or None."""
+    if model_cfg is None:
+        return None
+    if isinstance(model_cfg, str):
+        model_cfg = Config.fromfile(model_cfg)
+    head = model_cfg.get('model', {}).get('head', {})
+    if isinstance(head, (list, tuple)):
+        head = head[-1] if head else {}
+    num_classes = head.get('num_classes')
+    return int(num_classes) if num_classes else None
+
+
+def _with_topk(model_dir: str, topk: int):
+    """Link an SDK model folder with ``topk`` raised to ``topk``.
+
+    Returns a ``TemporaryDirectory`` (or None when the folder already gives
+    that many classes or is not a folder with a pipeline.json).
+    """
+    import json
+    import os
+    import os.path as osp
+    import tempfile
+    pipeline_file = osp.join(model_dir, 'pipeline.json')
+    if not osp.isfile(pipeline_file):
+        return None
+    with open(pipeline_file) as f:
+        pipeline = json.load(f)
+    changed = False
+    for task in pipeline.get('pipeline', {}).get('tasks', []):
+        params = task.get('params')
+        if task.get('name') == 'postprocess' and isinstance(params, dict) \
+                and params.get('topk', 1) < topk:
+            params['topk'] = topk
+            changed = True
+    if not changed:
+        return None
+    tmp_dir = tempfile.TemporaryDirectory(prefix='mmdeploy_sdk_cls_')
+    for name in os.listdir(model_dir):
+        if name != 'pipeline.json':
+            os.symlink(
+                osp.abspath(osp.join(model_dir, name)),
+                osp.join(tmp_dir.name, name))
+    with open(osp.join(tmp_dir.name, 'pipeline.json'), 'w') as f:
+        json.dump(pipeline, f, indent=4)
+    return tmp_dir
+
+
+def _score_vector(pred: np.ndarray, num_classes: int) -> np.ndarray:
+    """Turn the SDK's (label, score) pairs into a score per class.
+
+    Classes the SDK did not return get -inf, so they rank below the returned
+    ones.
+    """
+    scores = np.full(num_classes, -np.inf, dtype=np.float32)
+    scores[pred[:, 0].astype(np.int64)] = pred[:, 1]
+    return scores
 
 
 @__BACKEND_MODEL.register_module('rknn')

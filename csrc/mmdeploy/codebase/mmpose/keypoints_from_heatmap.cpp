@@ -1,6 +1,7 @@
 // Copyright (c) OpenMMLab. All rights reserved.
 
 #include <cctype>
+#include <limits>
 #include <opencv2/imgproc.hpp>
 
 #include "mmdeploy/core/device.h"
@@ -161,14 +162,21 @@ class TopdownHeatmapBaseHeadDecode : public MMPose {
           auto _data = [&](int y, int x) { return *(data + y * W + x); };
           int px = *(pred.data<float>() + i * 3 + 0);
           int py = *(pred.data<float>() + i * 3 + 1);
-          if (1 < px && px < W - 1 && 1 < py && py < H - 1) {
-            float v1 = _data(py, px + 1) - _data(py, px - 1);
-            float v2 = _data(py + 1, px) - _data(py - 1, px);
-            *(pred.data<float>() + i * 3 + 0) += (v1 > 0) ? 0.25 : ((v1 < 0) ? -0.25 : 0);
-            *(pred.data<float>() + i * 3 + 1) += (v2 > 0) ? 0.25 : ((v2 < 0) ? -0.25 : 0);
-            if (post_process_ == "megvii") {
-              *(pred.data<float>() + i * 3 + 0) += 0.5;
-              *(pred.data<float>() + i * 3 + 1) += 0.5;
+          float* kpt = pred.data<float>() + i * 3;
+          auto sign = [](float v) { return (v > 0) ? 0.25f : ((v < 0) ? -0.25f : 0.f); };
+          if (post_process_ == "megvii") {
+            // MegviiHeatmap.decode: both directions, only away from the border
+            if (1 < px && px < W - 1 && 1 < py && py < H - 1) {
+              kpt[0] += sign(_data(py, px + 1) - _data(py, px - 1)) + 0.5f;
+              kpt[1] += sign(_data(py + 1, px) - _data(py - 1, px)) + 0.5f;
+            }
+          } else {
+            // refine_keypoints of MMPose 1.x: x and y are refined independently
+            if (1 < px && px < W - 1 && 0 < py && py < H) {
+              kpt[0] += sign(_data(py, px + 1) - _data(py, px - 1));
+            }
+            if (1 < py && py < H - 1 && 0 < px && px < W) {
+              kpt[1] += sign(_data(py + 1, px) - _data(py - 1, px));
             }
           }
         }
@@ -196,11 +204,8 @@ class TopdownHeatmapBaseHeadDecode : public MMPose {
     int K = heatmap.shape(1);
     int H = heatmap.shape(2);
     int W = heatmap.shape(3);
-    for (int i = 0; i < K; i++) {
-      float* data = heatmap.data<float>() + i * H * W;
-      cv::Mat work = cv::Mat(H, W, CV_32FC(1), data);
-      cv::GaussianBlur(work, work, {kernel, kernel}, 0);  // inplace
-    }
+    // as MMPose 1.x refine_keypoints_dark_udp: zero-padded blur that keeps the maximum
+    heatmap = gaussian_blur(heatmap, kernel);
     std::for_each(heatmap.data<float>(), heatmap.data<float>() + K * H * W, [](float& x) {
       x = std::max(0.001f, std::min(50.f, x));
       x = std::log(x);
@@ -230,6 +235,9 @@ class TopdownHeatmapBaseHeadDecode : public MMPose {
       vector<float> _data0 = {dx, dy};
       vector<float> _data1 = {dxx, dxy, dxy, dyy};
       cv::Mat derivative = cv::Mat(2, 1, CV_32FC1, _data0.data());
+      // + eps * I, as MMPose 1.x, for a flat neighbourhood
+      _data1[0] += std::numeric_limits<float>::epsilon();
+      _data1[3] += std::numeric_limits<float>::epsilon();
       cv::Mat hessian = cv::Mat(2, 2, CV_32FC1, _data1.data());
       cv::Mat hessianinv = hessian.inv();
       cv::Mat offset = -hessianinv * derivative;
@@ -277,6 +285,9 @@ class TopdownHeatmapBaseHeadDecode : public MMPose {
       vector<float> _data0 = {dx, dy};
       vector<float> _data1 = {dxx, dxy, dxy, dyy};
       cv::Mat derivative = cv::Mat(2, 1, CV_32FC1, _data0.data());
+      // + eps * I, as MMPose 1.x, for a flat neighbourhood
+      _data1[0] += std::numeric_limits<float>::epsilon();
+      _data1[3] += std::numeric_limits<float>::epsilon();
       cv::Mat hessian = cv::Mat(2, 2, CV_32FC1, _data1.data());
       if (std::fabs(dxx * dyy - dxy * dxy) > 1e-6) {
         cv::Mat hessianinv = hessian.inv();
