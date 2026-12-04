@@ -94,8 +94,9 @@ int mmdeploy_pose_detector_create_input(const mmdeploy_mat_t* mats, int mat_coun
     auto add_bbox = [&](const Mat& img, const mmdeploy_rect_t* bbox) {
       Value::Array b;
       if (bbox) {
-        float width = bbox->right - bbox->left + 1;
-        float height = bbox->bottom - bbox->top + 1;
+        // MMPose 1.x convention (bbox_xyxy2cs): width = x2 - x1, no + 1
+        float width = bbox->right - bbox->left;
+        float height = bbox->bottom - bbox->top;
         b = {bbox->left, bbox->top, width, height, 1.0};
       } else {
         b = {0, 0, img.width(), img.height(), 1.0};
