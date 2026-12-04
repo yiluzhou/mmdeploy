@@ -48,7 +48,7 @@ def process_model_config(
             test_pipeline.pop(i)
         elif trans['type'] == 'GetBBoxCenterScale':
             trans['type'] = 'TopDownGetBboxCenterScale'
-            trans['padding'] = 1.25  # default argument
+            trans['padding'] = trans.get('padding', 1.25)
             trans['image_size'] = input_size
         elif trans['type'] == 'TopdownAffine':
             trans['type'] = 'TopDownAffine'
@@ -358,10 +358,23 @@ class PoseDetection(BaseTask):
         if self.model_cfg.model.type == 'TopdownPoseEstimator':
             component = 'TopdownHeatmapSimpleHeadDecode'
             if codec.type == 'MSRAHeatmap':
-                params['post_process'] = 'default'
+                if codec.get('unbiased', False):
+                    # DARK
+                    params['post_process'] = 'unbiased'
+                    params['modulate_kernel'] = codec.get(
+                        'blur_kernel_size', 11)
+                else:
+                    params['post_process'] = 'default'
             elif codec.type == 'UDPHeatmap':
                 params['post_process'] = 'default'
                 params['use_udp'] = True
+                heatmap_type = codec.get('heatmap_type', 'gaussian')
+                params['target_type'] = dict(
+                    gaussian='GaussianHeatmap',
+                    combined='CombinedTarget')[heatmap_type]
+                params['modulate_kernel'] = codec.get('blur_kernel_size', 11)
+                params['valid_radius_factor'] = codec.get(
+                    'radius_factor', 0.0546875)
             elif codec.type == 'MegviiHeatmap':
                 params['post_process'] = 'megvii'
                 params['modulate_kernel'] = self.model_cfg.kernel_sizes[-1]
