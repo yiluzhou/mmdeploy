@@ -64,7 +64,20 @@ Checked against MMDeploy 1.3.1 on Python 3.9, PyTorch 2.0, ONNX Runtime
 - **SDK**: the C, C++ and Python demos (classification, detection,
   instance segmentation, pose estimation, detection + pose, pose tracking)
   run on `cpu` with ONNX Runtime and on `cuda` with TensorRT and ONNX
-  Runtime, and their results match the Python model converter's.
+  Runtime. Its accuracy is that of the Python backend wrappers
+  (`tools/test.py`, TensorRT FP16; Python / SDK): COCO keypoint AP with
+  ground-truth boxes RTMPose-m 77.30 / 77.30, HRNet-W32 75.80 / 75.83,
+  ViTPose-B 77.38 / 77.37; Imagenette top-1 ResNet-50 86.04 / 86.06 %,
+  EfficientNet-B0 85.76 / 85.76 %. Single keypoints can differ by a pixel or
+  more where the heatmap has two nearly equal peaks: the SDK crops with the
+  `warpAffine` of its own OpenCV build (ppl.cv on `cuda`), whose pixels differ
+  slightly from OpenCV 5's in Python.
+- **SDK limits**: the SDK has no Pillow resize, so for models whose test
+  pipeline resizes with `backend='pillow'` its input differs a little from
+  MMPretrain's (Imagenette top-1, Python / SDK: MobileNetV3-L 88.23 / 89.53 %,
+  DeiT-S 87.54 / 87.11 %). Bottom-up pose models (RTMO, YOLOX-Pose:
+  `BottomupResize`) are not supported by the SDK; creating such a model fails
+  with an error (C API status, Python `RuntimeError`, C++ exception).
 - **CPU only**: in an environment with CPU PyTorch, the `onnxruntime` CPU
   wheel and the SDK built for the `cpu` device, with no GPU visible: the unit
   tests pass (245 passed, none failed; the GPU tests skip), the 16 models
