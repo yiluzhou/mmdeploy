@@ -30,6 +30,15 @@ if (TARGET mmdeploy)
                 $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/spdlog/include>
                 $<INSTALL_INTERFACE:include/mmdeploy/third_party>)
     endif ()
+    # mmdeploy::Status, used by these headers, has members that depend on the
+    # MMDEPLOY_STATUS_USE_* definitions of mmdeploy_core. The shared library links
+    # mmdeploy_core privately, so pass them on here; otherwise programs see another
+    # Status layout than the library and crash when it formats an error.
+    get_target_property(_status_defs mmdeploy_core INTERFACE_COMPILE_DEFINITIONS)
+    if (_status_defs)
+        list(FILTER _status_defs INCLUDE REGEX "^(-D)?MMDEPLOY_STATUS_USE_")
+        target_compile_definitions(${PROJECT_NAME} INTERFACE ${_status_defs})
+    endif ()
     target_link_libraries(mmdeploy INTERFACE ${PROJECT_NAME})
 else ()
     target_link_libraries(${PROJECT_NAME} INTERFACE mmdeploy::core)
