@@ -266,6 +266,14 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
     fp32_outputs = set(
         out for node in model.graph.node if blocked(node)
         for out in node.output if types.get(out) == FLOAT)
+    # custom ops (FP32 kernels, fed FP32) whose output type shape inference
+    # does not know; the nodes after them were not typed either (GroupNorm:
+    # TRTInstanceNormalization -> Reshape -> Mul with an FP16 weight)
+    untyped_custom = set(
+        out for node in model.graph.node
+        if blocked(node) and node.domain not in ('', 'ai.onnx')
+        for out in node.output if not types.get(out))
+    fp32_outputs |= untyped_custom
     # FP32 graph outputs (see _fix_output_types) read inside the graph
     fp32_outputs |= set(out.name for out in model.graph.output
                         if out.type.tensor_type.elem_type == FLOAT)
@@ -273,8 +281,10 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
     fp32_inputs = {'Resize': (1, 2), 'Upsample': (1, )}
     nodes, casts = [], {}
     for node in model.graph.node:
-        if not blocked(node) and node.op_type != 'Cast' and any(
-                types.get(out) == FLOAT16 for out in node.output):
+        converted = any(types.get(out) == FLOAT16 for out in node.output) or (
+            any(name in untyped_custom for name in node.input)
+            and not any(types.get(out) == FLOAT for out in node.output))
+        if not blocked(node) and node.op_type != 'Cast' and converted:
             for idx, name in enumerate(node.input):
                 if name not in fp32_outputs or idx in fp32_inputs.get(
                         node.op_type, ()):

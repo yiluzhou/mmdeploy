@@ -533,3 +533,56 @@ def test_quantize_static_with_trt_only_op(tmp_path):
     ops = [n.op_type for n in out.graph.node]
     assert ops.count('TRTBicubicInterpolate') == 1
     assert 'QuantizeLinear' in ops and 'Resize' not in ops
+
+
+def test_convert_onnx_to_fp16_casts_untyped_custom_op_outputs(tmp_path):
+    """GroupNorm for TensorRT: TRTInstanceNormalization (blocked, FP32, output
+    type unknown to shape inference) -> Reshape -> Mul with a weight.
+
+    The Mul must not mix FP32 and FP16 (TensorRT's strongly typed parser
+    rejects it).
+    """
+    rng = np.random.default_rng(8)
+    nodes = [
+        helper.make_node('Reshape', ['input', 'shape3'], ['r1']),
+        helper.make_node(
+            'TRTInstanceNormalization', ['r1', 'gamma', 'beta'], ['norm'],
+            domain='mmdeploy',
+            name='inorm',
+            epsilon=1e-5),
+        helper.make_node('Shape', ['input'], ['in_shape']),
+        helper.make_node('Reshape', ['norm', 'in_shape'], ['r2']),
+        helper.make_node('Mul', ['r2', 'weight'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 4, 3, 3])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 4, 3, 3])
+        ],
+        initializer=[
+            numpy_helper.from_array(np.array([0, 2, -1], np.int64), 'shape3'),
+            numpy_helper.from_array(np.ones(2, np.float32), 'gamma'),
+            numpy_helper.from_array(np.zeros(2, np.float32), 'beta'),
+            numpy_helper.from_array(
+                rng.random((1, 4, 1, 1), dtype=np.float32), 'weight')
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    fp16 = onnx.shape_inference.infer_shapes(
+        onnx_precision.convert_onnx_to_fp16(model))
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(fp16.graph.value_info) + list(fp16.graph.output)
+    }
+    types.update({i.name: i.data_type for i in fp16.graph.initializer})
+    mul = [n for n in fp16.graph.node if n.op_type == 'Mul'][0]
+    assert [types.get(i) for i in mul.input] == [TensorProto.FLOAT16] * 2
