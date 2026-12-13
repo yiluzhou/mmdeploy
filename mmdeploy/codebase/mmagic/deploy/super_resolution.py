@@ -64,6 +64,19 @@ def process_model_config(model_cfg: mmengine.Config,
     return config
 
 
+def _input_channel_order(model_cfg: mmengine.Config) -> str:
+    """Channel order of the input image the test pipeline loads ('bgr' or
+    'rgb'): MMagic's LoadImageFromFile of the input (key 'img') takes
+    ``channel_order``, default 'bgr'."""
+    pipeline = model_cfg.get('test_pipeline',
+                             model_cfg.get('val_pipeline', []))
+    for transform in pipeline:
+        if 'LoadImageFromFile' in str(transform.get('type', '')) and \
+                transform.get('key', 'img') == 'img':
+            return transform.get('channel_order', 'bgr')
+    return 'bgr'
+
+
 def _get_dataset_metainfo(model_cfg: Config):
     """Get metainfo of dataset.
 
@@ -131,13 +144,17 @@ class SuperResolution(BaseTask):
                  device: str):
         super(SuperResolution, self).__init__(model_cfg, deploy_cfg, device)
 
-    def build_backend_model(self,
-                            model_files: Sequence[str] = None,
-                            **kwargs) -> torch.nn.Module:
+    def build_backend_model(
+            self,
+            model_files: Sequence[str] = None,
+            data_preprocessor_updater: Optional[Callable] = None,
+            **kwargs) -> torch.nn.Module:
         """Initialize backend model.
 
         Args:
             model_files (Sequence[str]): Input model files. Default is None.
+            data_preprocessor_updater (Callable | None): A function to update
+                the data_preprocessor. Defaults to None.
 
         Returns:
             nn.Module: An initialized backend model.
@@ -145,6 +162,8 @@ class SuperResolution(BaseTask):
         from .super_resolution_model import build_super_resolution_model
         data_preprocessor = deepcopy(
             self.model_cfg.model.get('data_preprocessor', {}))
+        if data_preprocessor_updater is not None:
+            data_preprocessor = data_preprocessor_updater(data_preprocessor)
         data_preprocessor.setdefault('type', 'mmagic.EditDataPreprocessor')
         model = build_super_resolution_model(
             model_files,
@@ -153,6 +172,9 @@ class SuperResolution(BaseTask):
             device=self.device,
             data_preprocessor=data_preprocessor,
             **kwargs)
+        # the data preprocessor too, as in the other codebases: its output is
+        # the backend's input
+        model = model.to(self.device).eval()
         return model
 
     def create_input(self,
@@ -163,7 +185,8 @@ class SuperResolution(BaseTask):
         """Create input for editing processor.
 
         Args:
-            imgs (str | np.ndarray): Input image(s).
+            imgs (str | np.ndarray): Input image(s); arrays in BGR order, as
+                from ``mmcv.imread``.
             input_shape (Sequence[int] | None): A list of two integer in
              (width, height) format specifying input shape. Defaults to `None`.
             data_preprocessor (BaseDataPreprocessor): The data preprocessor
@@ -183,11 +206,16 @@ class SuperResolution(BaseTask):
             raise AssertionError('imgs must be strings or numpy arrays')
 
         cfg = process_model_config(self.model_cfg, imgs, input_shape)
+        # arrays skip LoadImageFromFile; give them its channel order (arrays
+        # are BGR, as from mmcv.imread / cv2.imread and for the SDK)
+        to_rgb = _input_channel_order(self.model_cfg) == 'rgb'
 
         test_pipeline = Compose(cfg.test_pipeline)
         data_arr = []
         for img in imgs:
             if isinstance(img, np.ndarray):
+                if to_rgb and img.ndim == 3 and img.shape[2] == 3:
+                    img = np.ascontiguousarray(img[..., ::-1])
                 data = dict(img=img)
             else:
                 data = dict(img_path=img)

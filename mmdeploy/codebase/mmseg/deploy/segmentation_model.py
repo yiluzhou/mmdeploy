@@ -36,11 +36,22 @@ class End2EndModel(BaseBackendModel):
                  device: str,
                  deploy_cfg: Union[str, Config] = None,
                  data_preprocessor: Optional[Union[dict, nn.Module]] = None,
+                 model_cfg: Optional[Union[str, Config]] = None,
                  **kwargs):
         super(End2EndModel, self).__init__(
             deploy_cfg=deploy_cfg, data_preprocessor=data_preprocessor)
         self.deploy_cfg = deploy_cfg
         self.device = device
+        # as the segmentor's postprocess_result: align_corners of the (last)
+        # decode head and its threshold for a single output channel
+        head = {}
+        if model_cfg is not None:
+            head = load_config(model_cfg)[0].get('model',
+                                                 {}).get('decode_head', {})
+            if isinstance(head, (list, tuple)):
+                head = head[-1]
+        self.align_corners = head.get('align_corners', False)
+        self.threshold = head.get('threshold', 0.3)
         self._init_wrapper(
             backend=backend,
             backend_files=backend_files,
@@ -101,19 +112,41 @@ class End2EndModel(BaseBackendModel):
             list[:obj:`SegDataSample`]: The updated seg data samples.
         """
 
+        from mmseg.models.utils import resize
+        with_argmax = get_codebase_config(self.deploy_cfg).get(
+            'with_argmax', True)
         predictions = []
         for seg_pred, data_sample in zip(batch_outputs, data_samples):
-            # resize seg_pred to original image shape
             metainfo = data_sample.metainfo
-            if get_codebase_config(self.deploy_cfg).get('with_argmax',
-                                                        True) is False:
-                seg_pred = seg_pred.argmax(dim=0, keepdim=True)
-            if metainfo['ori_shape'] != metainfo['img_shape']:
-                from mmseg.models.utils import resize
+            # remove the padding the data preprocessor added (size_divisor),
+            # as BaseSegmentor.postprocess_result
+            padding = metainfo.get('img_padding_size',
+                                   metainfo.get('padding_size'))
+            if padding is not None and any(padding):
+                left, right, top, bottom = padding
+                height, width = seg_pred.shape[-2:]
+                seg_pred = seg_pred[..., top:height - bottom,
+                                    left:width - right]
+            ori_shape = tuple(metainfo['ori_shape'][:2])
+            if with_argmax is False and seg_pred.is_floating_point():
+                # scores: resize bilinearly, then take the classes, as PyTorch
+                if tuple(seg_pred.shape[-2:]) != ori_shape:
+                    seg_pred = resize(
+                        seg_pred.unsqueeze(0).to(torch.float32),
+                        size=ori_shape,
+                        mode='bilinear',
+                        align_corners=self.align_corners).squeeze(0)
+                if seg_pred.shape[0] > 1:
+                    seg_pred = seg_pred.argmax(dim=0, keepdim=True)
+                else:
+                    seg_pred = (seg_pred.sigmoid() > self.threshold).to(
+                        torch.int64)
+            elif tuple(seg_pred.shape[-2:]) != ori_shape:
+                # class indices: nearest neighbour
                 ori_type = seg_pred.dtype
                 seg_pred = resize(
                     seg_pred.unsqueeze(0).to(torch.float32),
-                    size=metainfo['ori_shape'],
+                    size=ori_shape,
                     mode='nearest').squeeze(0).to(ori_type)
             data_sample.set_data(
                 dict(pred_sem_seg=PixelData(**dict(data=seg_pred))))
@@ -229,6 +262,7 @@ def build_segmentation_model(
             device=device,
             deploy_cfg=deploy_cfg,
             data_preprocessor=data_preprocessor,
+            model_cfg=model_cfg,
             **kwargs))
 
     return backend_segmentor

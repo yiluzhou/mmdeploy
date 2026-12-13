@@ -30,6 +30,7 @@ class Task(AdvancedEnum):
     VIDEO_RECOGNITION = 'VideoRecognition'
     ModelCompress = 'ModelCompress'
     MONO_DETECTION = 'MonoDetection'
+    BODY_MESH_ESTIMATION = 'BodyMeshEstimation'
 
 
 class Codebase(AdvancedEnum):
@@ -45,6 +46,7 @@ class Codebase(AdvancedEnum):
     MMACTION = 'mmaction'
     MMRAZOR = 'mmrazor'
     MMYOLO = 'mmyolo'
+    MMHUMAN3D = 'mmhuman3d'
 
 
 class IR(AdvancedEnum):

@@ -7,9 +7,27 @@ from packaging.version import parse
 from mmdeploy.core import FUNCTION_REWRITER, SYMBOLIC_REWRITER
 
 
+def _graph_bound(bound, size_value, size: int, default):
+    """A slice bound for the graph, normalized like Python's but written with
+    the (possibly traced) size of the dimension: negative bounds count from the
+    end, bounds beyond the size are clipped."""
+    if bound is None:
+        return default
+    value = int(bound)
+    if value >= 0:
+        return bound if value <= size else size_value
+    return size_value + bound if -value <= size else 0
+
+
 @FUNCTION_REWRITER.register_rewriter(func_name='torch.Tensor.__setitem__')
 def tensor__setitem__default(self, key, value):
-    """Rewrite `setitem` to ease the index put."""
+    """Rewrite `setitem` to ease the index put.
+
+    Only keys of plain slices (integer or None bounds, step 1) are rewritten;
+    anything else uses the original op. Slices are normalized as Python does
+    (``slice.indices``): negative bounds count from the end, out-of-range
+    bounds are clipped, and an empty slice sets nothing.
+    """
     ctx = FUNCTION_REWRITER.get_context()
 
     # only support torch>=1.9.0
@@ -19,52 +37,70 @@ def tensor__setitem__default(self, key, value):
     if isinstance(key, slice):
         key = (key, )
 
-    if not isinstance(key, Sequence):
+    if not isinstance(key, Sequence) or len(key) > self.dim():
         return ctx.origin_func(self, key, value)
 
+    def _plain(bound):
+        # None, an int, or an integer scalar tensor (traced shapes)
+        if bound is None:
+            return True
+        if isinstance(bound, torch.Tensor):
+            return bound.dim() == 0 and not bound.is_floating_point() \
+                and bound.dtype != torch.bool
+        return isinstance(bound, int) and not isinstance(bound, bool)
+
     for k in key:
-        if not isinstance(k, slice) or k.step is not None:
+        if not isinstance(k, slice) or k.step not in (None, 1) \
+                or not _plain(k.start) or not _plain(k.stop):
             return ctx.origin_func(self, key, value)
+
+    def _int(bound):
+        return None if bound is None else int(bound)
+
+    self_shape = self.shape
+    bounds = []
+    for i, k in enumerate(key):
+        size = int(self_shape[i])
+        start, stop, _ = slice(_int(k.start), _int(k.stop)).indices(size)
+        stop = max(start, stop)
+        if start == stop:
+            # an empty slice: nothing to set
+            return
+        # the bounds for the graph: from the (possibly traced) size, so a
+        # model exported with dynamic shapes stays right for other sizes
+        bounds.append(
+            (start, stop, _graph_bound(k.start, self_shape[i], size, 0),
+             _graph_bound(k.stop, self_shape[i], size, self_shape[i]), size))
+    norm_key = tuple(slice(b[2], b[3]) for b in bounds)
 
     out = value
 
     # value could be scalar or single value Tensor
-    self_shape = self.shape
-    out_shape = list(self_shape)
-    for i, k in enumerate(key):
-        start = 0 if k.start is None else k.start
-        start = start if start >= 0 else self_shape[i] + start
-        stop = self_shape[i] if k.stop is None else k.stop
-        stop = stop if stop >= 0 else self_shape[i] + stop
-        out_shape[i] = stop - start
-
     if not isinstance(out, torch.Tensor):
-        out = self.new_full(out_shape, out)
+        out = torch.full_like(self[norm_key], out)
     elif out.numel() == 1:
-        out = out.expand(out_shape)
+        out = out.reshape([1] * self.dim()).expand_as(self[norm_key])
 
-    for i, k in enumerate(key):
-        if k == slice(None):
+    for i, (start, stop, start_b, stop_b, size) in enumerate(bounds):
+        if start == 0 and stop == size:
             continue
 
         cat_list = []
 
         # slice self start
-        if k.start is not None:
+        if start > 0:
             self_slice_start = (slice(None), ) * i + (slice(
-                0, k.start), ) + key[i + 1:]
-            self_start = self[self_slice_start]
-            cat_list.append(self_start)
+                0, start_b), ) + norm_key[i + 1:]
+            cat_list.append(self[self_slice_start])
 
         # add value
         cat_list.append(out)
 
         # slice self end
-        if k.stop is not None:
+        if stop < size:
             self_slice_end = (slice(None), ) * i + (slice(
-                k.stop, None), ) + key[i + 1:]
-            self_end = self[self_slice_end]
-            cat_list.append(self_end)
+                stop_b, None), ) + norm_key[i + 1:]
+            cat_list.append(self[self_slice_end])
 
         # concate
         out = torch.cat(cat_list, dim=i)

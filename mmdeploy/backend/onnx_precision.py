@@ -100,6 +100,20 @@ def get_variance_nodes(model: onnx.ModelProto) -> List[str]:
     return names
 
 
+def get_activation_matmuls(model: onnx.ModelProto) -> List[str]:
+    """Names of the MatMul nodes none of whose inputs is a constant: products
+    of two activations (attention), not linear layers."""
+    constants = {i.name for i in model.graph.initializer}
+    constants |= {
+        o
+        for n in model.graph.node if n.op_type == 'Constant' for o in n.output
+    }
+    return [
+        n.name for n in model.graph.node
+        if n.op_type == 'MatMul' and not any(i in constants for i in n.input)
+    ]
+
+
 def get_few_channel_convs(model: onnx.ModelProto,
                           max_channels: int = 4) -> List[str]:
     """Names of the non-grouped Conv nodes with at most ``max_channels`` input
@@ -176,20 +190,83 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         node_block_list += get_variance_nodes(model)
     if op_block_list is None:
         op_block_list = float16.DEFAULT_OP_BLOCK_LIST
-    model = float16.convert_float_to_float16(
-        model,
-        min_positive_val=min_positive_val,
-        max_finite_val=max_finite_val,
-        keep_io_types=keep_io_types,
-        disable_shape_infer=disable_shape_infer,
-        op_block_list=list(op_block_list),
-        node_block_list=node_block_list or None)
+    origin_cleanup = float16.remove_unnecessary_cast_node
+    float16.remove_unnecessary_cast_node = _remove_unnecessary_cast_node
+    try:
+        model = float16.convert_float_to_float16(
+            model,
+            min_positive_val=min_positive_val,
+            max_finite_val=max_finite_val,
+            keep_io_types=keep_io_types,
+            disable_shape_infer=disable_shape_infer,
+            op_block_list=list(op_block_list),
+            node_block_list=node_block_list or None)
+    finally:
+        float16.remove_unnecessary_cast_node = origin_cleanup
     model = _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
     model = _fix_output_consumers(model, set(op_block_list),
                                   set(node_block_list))
     if keep_io_types:
         model = _fix_output_types(model, output_types)
     return _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+
+
+def _remove_unnecessary_cast_node(graph: onnx.GraphProto):
+    """onnxconverter-common's ``remove_unnecessary_cast_node`` (1.16), also for
+    a ``Cast(to=FLOAT)`` read by several nodes.
+
+    It removes ``Cast(to=FLOAT16) -> Cast(to=FLOAT)`` pairs and connects the
+    nodes after the pair to the node before it. With several nodes after the
+    pair it raised ``AttributeError: 'list' object has no attribute 'input'``
+    (SegNeXt). The pairs found are the same; all readers are reconnected.
+    """
+    FLOAT, FLOAT16 = onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16
+    casts = [n for n in graph.node if n.op_type == 'Cast']
+    by_name = {n.name: n for n in casts}
+    cast_of_input = {i: n for n in casts for i in n.input}
+    cast_of_output = {o: n for n in casts for o in n.output}
+    downstream, upstream = {}, {}
+    for node in graph.node:
+        for name in node.input:
+            if name in cast_of_output:
+                downstream.setdefault(cast_of_output[name].name,
+                                      []).append(node)
+        for name in node.output:
+            if name in cast_of_input:
+                upstream[cast_of_input[name].name] = node
+    removable = [
+        n for n in casts
+        if not (n.name in upstream and upstream[n.name].op_type == 'Constant')
+    ]
+
+    def to(node):
+        return node.attribute[0].i
+
+    pairs = []
+    for name, nodes in downstream.items():
+        first = by_name[name]
+        # as onnxconverter-common: only a Cast read by exactly one node
+        if len(nodes) != 1:
+            continue
+        second = nodes[0]
+        if second.op_type == 'Cast' and to(first) == FLOAT16 and \
+                to(second) == FLOAT and first in removable and \
+                second in removable:
+            pairs.append((first, second))
+    for first, second in pairs:
+        up = upstream.get(first.name)
+        readers = downstream.get(second.name, [])
+        if up is not None and not readers:
+            raise ValueError('The downstream node of the second cast node '
+                             'should be graph output')
+        source = first.input[0]
+        for reader in readers:
+            for i, name in enumerate(reader.input):
+                if name in second.output:
+                    reader.input[i] = source
+    for first, second in pairs:
+        graph.node.remove(first)
+        graph.node.remove(second)
 
 
 def _remove_initializer_inputs(model: onnx.ModelProto) -> onnx.ModelProto:
@@ -266,6 +343,14 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
     fp32_outputs = set(
         out for node in model.graph.node if blocked(node)
         for out in node.output if types.get(out) == FLOAT)
+    # custom ops (FP32 kernels, fed FP32) whose output type shape inference
+    # does not know; the nodes after them were not typed either (GroupNorm:
+    # TRTInstanceNormalization -> Reshape -> Mul with an FP16 weight)
+    untyped_custom = set(
+        out for node in model.graph.node
+        if blocked(node) and node.domain not in ('', 'ai.onnx')
+        for out in node.output if not types.get(out))
+    fp32_outputs |= untyped_custom
     # FP32 graph outputs (see _fix_output_types) read inside the graph
     fp32_outputs |= set(out.name for out in model.graph.output
                         if out.type.tensor_type.elem_type == FLOAT)
@@ -273,8 +358,10 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
     fp32_inputs = {'Resize': (1, 2), 'Upsample': (1, )}
     nodes, casts = [], {}
     for node in model.graph.node:
-        if not blocked(node) and node.op_type != 'Cast' and any(
-                types.get(out) == FLOAT16 for out in node.output):
+        converted = any(types.get(out) == FLOAT16 for out in node.output) or (
+            any(name in untyped_custom for name in node.input)
+            and not any(types.get(out) == FLOAT for out in node.output))
+        if not blocked(node) and node.op_type != 'Cast' and converted:
             for idx, name in enumerate(node.input):
                 if name not in fp32_outputs or idx in fp32_inputs.get(
                         node.op_type, ()):
@@ -512,6 +599,7 @@ def quantize_onnx_int8(model_path: str,
                        symmetric_weight: bool = True,
                        op_types_to_quantize: Optional[Iterable[str]] = None,
                        nodes_to_exclude: Optional[Iterable[str]] = None,
+                       quantize_activation_matmul: bool = True,
                        pre_process: bool = True,
                        extra_options: Optional[Dict] = None,
                        **kwargs) -> str:
@@ -541,6 +629,11 @@ def quantize_onnx_int8(model_path: str,
             ``None``: all supported ops (static) or MatMul/Gemm (dynamic).
         nodes_to_exclude (Iterable[str] | None): Node names to keep in FP32.
             Custom ops are never quantized.
+        quantize_activation_matmul (bool): Also quantize MatMuls of two
+            activations (attention scores and values, OCRNet's object
+            context, SegNeXt's matrix decomposition). False keeps them in FP32
+            and quantizes only MatMuls with a constant (weight) input, the
+            linear layers. Defaults to True.
         pre_process (bool): Run ``quant_pre_process`` (shape inference and
             graph optimization) first.
         extra_options (dict | None): More options for onnxruntime.
@@ -567,6 +660,8 @@ def quantize_onnx_int8(model_path: str,
         if pre_process:
             src_path = _pre_process(src_path, tmp_dir, len(custom_nodes) > 0)
         exclude = list(nodes_to_exclude or []) + custom_nodes
+        if not quantize_activation_matmul:
+            exclude += get_activation_matmuls(onnx.load(src_path))
         options = dict(extra_options or {})
 
         if quant_mode == 'dynamic':
@@ -634,6 +729,81 @@ def quantize_onnx_int8(model_path: str,
     return output_path
 
 
+def _bicubic_twin(node: onnx.NodeProto,
+                  model: onnx.ModelProto) -> List[onnx.NodeProto]:
+    """``mmdeploy::TRTBicubicInterpolate`` as ONNX ``Resize`` (cubic, as
+    PyTorch's bicubic interpolation)."""
+    attrs = {
+        a.name: onnx.helper.get_attribute_value(a)
+        for a in node.attribute
+    }
+    scale = list(attrs.get('scale_factor', [1.0, 1.0]))
+    align_corners = bool(attrs.get('align_corners', 0))
+    scales_name = node.name + '_twin_scales'
+    model.graph.initializer.append(
+        onnx.numpy_helper.from_array(
+            np.array([1.0, 1.0] + scale, dtype=np.float32), scales_name))
+    return [
+        onnx.helper.make_node(
+            'Resize', [node.input[0], '', scales_name],
+            list(node.output),
+            name=node.name,
+            mode='cubic',
+            cubic_coeff_a=-0.75,
+            coordinate_transformation_mode='align_corners'
+            if align_corners else 'pytorch_half_pixel')
+    ]
+
+
+def _instance_norm_twin(node: onnx.NodeProto,
+                        model: onnx.ModelProto) -> List[onnx.NodeProto]:
+    """``mmdeploy::TRTInstanceNormalization`` as ONNX ``InstanceNormalization``
+    (same inputs and epsilon)."""
+    attrs = {
+        a.name: onnx.helper.get_attribute_value(a)
+        for a in node.attribute
+    }
+    return [
+        onnx.helper.make_node(
+            'InstanceNormalization',
+            list(node.input),
+            list(node.output),
+            name=node.name,
+            epsilon=float(attrs.get('epsilon', 1e-5)))
+    ]
+
+
+# TensorRT-only custom ops with a standard ONNX equivalent: used to calibrate
+# INT8 in ONNX Runtime, which has no kernels for them
+_TRT_OP_TWINS = {
+    'TRTBicubicInterpolate': _bicubic_twin,
+    'TRTInstanceNormalization': _instance_norm_twin,
+}
+
+
+def standard_op_twin(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Replace TensorRT-only custom ops by standard ONNX ops computing the
+    same, keeping every tensor name.
+
+    INT8 calibration runs the model in ONNX Runtime to collect activation
+    ranges; the quantized model keeps the original ops (custom ops are not
+    quantized), only the calibration model uses the twins.
+    """
+    nodes = []
+    changed = False
+    for node in model.graph.node:
+        twin = _TRT_OP_TWINS.get(node.op_type)
+        if twin is not None and node.domain not in ('', 'ai.onnx'):
+            nodes += twin(node, model)
+            changed = True
+        else:
+            nodes.append(node)
+    if changed:
+        del model.graph.node[:]
+        model.graph.node.extend(nodes)
+    return model
+
+
 def get_custom_ops_library() -> Optional[str]:
     """Path of MMDeploy's ONNX Runtime custom ops, if built."""
     from mmdeploy.backend.onnxruntime.init_plugins import get_ops_path
@@ -643,25 +813,32 @@ def get_custom_ops_library() -> Optional[str]:
 
 @contextlib.contextmanager
 def _calibration_with_custom_ops(has_custom_ops: bool = True):
-    """Register MMDeploy's ORT custom ops in the calibration sessions.
+    """Calibration sessions for models with custom ops.
 
     onnxruntime.quantization builds its calibration session with fresh
-    SessionOptions; models with custom ops (NMS, RoIAlign, ...) would not load
-    without the library. Models without custom ops calibrate as they are.
+    SessionOptions. TensorRT-only ops are replaced by their standard ONNX twins
+    (``standard_op_twin``) in the calibration model; other custom ops (NMS,
+    RoIAlign, ...) need MMDeploy's ORT custom ops, registered when the library
+    is built. Models without custom ops calibrate as they are.
     """
     from onnxruntime.quantization import calibrate
-    lib = get_custom_ops_library() if has_custom_ops else None
-    origin = calibrate.CalibraterBase.create_inference_session
-    if lib is None:
+    if not has_custom_ops:
         yield
         return
+    lib = get_custom_ops_library()
+    origin = calibrate.CalibraterBase.create_inference_session
 
     def create_inference_session(self):
         import onnxruntime
+        model = onnx.load(self.augmented_model_path)
+        if any(n.op_type in _TRT_OP_TWINS for n in model.graph.node):
+            standard_op_twin(model)
+            onnx.save(model, self.augmented_model_path)
         sess_options = onnxruntime.SessionOptions()
         sess_options.graph_optimization_level = \
             onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
-        sess_options.register_custom_ops_library(lib)
+        if lib is not None:
+            sess_options.register_custom_ops_library(lib)
         self.infer_session = onnxruntime.InferenceSession(
             self.augmented_model_path,
             sess_options=sess_options,

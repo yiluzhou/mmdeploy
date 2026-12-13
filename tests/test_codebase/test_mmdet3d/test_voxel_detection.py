@@ -95,3 +95,45 @@ def test_single_gpu_test_and_evaluate():
     # Run test
     with TemporaryDirectory() as dir:
         task_processor.build_test_runner(model, dir)
+
+
+def test_build_backend_model_updater_and_cached_head(monkeypatch):
+    """build_backend_model takes the data preprocessor updater (as
+    mmdeploy.apis.inference_model passes it), and the head used to decode the
+    outputs is built once."""
+    from mmdeploy.backend.onnxruntime import ORTWrapper
+    from mmdeploy.codebase.mmdet3d.deploy.voxel_detection_model import \
+        VoxelDetectionModel
+    ort_apis.__dict__.update({'ORTWrapper': ORTWrapper})
+    called = []
+
+    def updater(cfg):
+        called.append(True)
+        return cfg
+
+    with SwitchBackendWrapper(ORTWrapper) as wrapper:
+        wrapper.set(outputs={})
+        model = task_processor.build_backend_model(
+            [''], task_processor.update_data_preprocessor)
+        model = task_processor.build_backend_model([''], updater)
+    assert called
+    built = []
+    origin = VoxelDetectionModel.build_head
+
+    def counting_build_head(model_cfg):
+        built.append(True)
+        return origin(model_cfg)
+
+    monkeypatch.setattr(VoxelDetectionModel, 'build_head',
+                        staticmethod(counting_build_head))
+    head = model._postprocess_head()
+    assert model._postprocess_head() is head
+    assert len(built) == 1
+
+
+def test_export2sdk_skips_unsupported_task(tmp_path):
+    """The SDK has no MMDetection3D tasks: --dump-info writes nothing and does
+    not fail."""
+    from mmdeploy.backend.sdk.export_info import export2SDK
+    export2SDK(deploy_cfg, model_cfg, str(tmp_path), pth='', device='cpu')
+    assert not list(tmp_path.iterdir())

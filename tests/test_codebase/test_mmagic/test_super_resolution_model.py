@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import numpy as np
 import pytest
 import torch
 from mmengine import Config
@@ -48,3 +49,31 @@ class TestEnd2EndModel:
         img_metas = DataSample(metainfo={'ori_img_shape': [(32, 32, 3)]})
         results = end2end_model.forward(input_img, img_metas)
         assert results is not None
+
+
+def test_sdk_end2end_model_gives_bgr(monkeypatch):
+    """The SDK Restorer takes BGR; the test pipeline loads RGB."""
+    from mmdeploy.codebase.base import BaseBackendModel
+    from mmdeploy.codebase.mmagic.deploy.super_resolution_model import \
+        SDKEnd2EndModel
+    model_cfg = load_config('tests/test_codebase/test_mmagic/data/model.py')[0]
+    seen = []
+
+    class FakeRestorer:
+
+        def invoke(self, img):
+            seen.append(img)
+            return np.repeat(np.repeat(img, 2, 0), 2, 1)
+
+    monkeypatch.setattr(BaseBackendModel, '_build_wrapper',
+                        staticmethod(lambda **kw: FakeRestorer()))
+    model = SDKEnd2EndModel(
+        Backend.SDK, [''],
+        'cpu',
+        model_cfg=model_cfg,
+        deploy_cfg=Config(dict(backend_config=dict(type='sdk'))))
+    rgb = torch.arange(3 * 4 * 4, dtype=torch.float32).reshape(3, 4, 4)
+    from mmagic.structures import DataSample
+    model.forward([rgb], [DataSample()])
+    np.testing.assert_array_equal(seen[0],
+                                  rgb.permute(1, 2, 0).numpy()[..., ::-1])

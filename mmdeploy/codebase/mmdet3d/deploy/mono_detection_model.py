@@ -47,6 +47,25 @@ class MonoDetectionModel(BaseBackendModel):
         self._init_wrapper(
             backend=backend, backend_files=backend_files, device=device)
 
+    def _postprocess_head(self):
+        """The detection head for the postprocess, built once: it decodes the
+        backend outputs (anchors, box coder, NMS) and needs no weights."""
+        head = getattr(self, '_head', None)
+        if head is None:
+            head = MonoDetectionModel.build_head(self.model_cfg)
+            self._head = head
+        return head
+
+    @staticmethod
+    def build_head(model_cfg: Config):
+        """Build the head of the model config used to decode the outputs."""
+        from mmengine.registry import MODELS
+        if 'bbox_head' in model_cfg.model:
+            return MODELS.build(model_cfg.model['bbox_head'])
+        if 'pts_bbox_head' in model_cfg.model:
+            return MODELS.build(model_cfg.model['pts_bbox_head'])
+        raise NotImplementedError('mmdet3d model bbox_head not found')
+
     def _init_wrapper(self, backend: Backend, backend_files: Sequence[str],
                       device: str):
         """Initialize backend wrapper.
@@ -92,7 +111,8 @@ class MonoDetectionModel(BaseBackendModel):
             model_cfg=self.model_cfg,
             deploy_cfg=self.deploy_cfg,
             outs=outputs,
-            metas=data_samples)
+            metas=data_samples,
+            head=self._postprocess_head())
 
         return prediction
 
@@ -159,7 +179,10 @@ class MonoDetectionModel(BaseBackendModel):
 
     @staticmethod
     def postprocess(model_cfg: Union[str, Config],
-                    deploy_cfg: Union[str, Config], outs: Dict, metas: Dict):
+                    deploy_cfg: Union[str, Config],
+                    outs: Dict,
+                    metas: Dict,
+                    head=None):
         """postprocess outputs to datasamples.
 
         Args:
@@ -182,16 +205,12 @@ class MonoDetectionModel(BaseBackendModel):
         if 'test_cfg' not in model_cfg.model:
             raise RuntimeError('test_cfg not found')
 
-        from mmengine.registry import MODELS
         cls_score = outs['cls_score']
         bbox_pred = outs['bbox_pred']
         batch_input_metas = [data_samples.metainfo for data_samples in metas]
 
-        head = None
-        if 'bbox_head' in model_cfg.model:
-            head = MODELS.build(model_cfg.model['bbox_head'])
-        else:
-            raise NotImplementedError('mmdet3d model bbox_head not found')
+        if head is None:
+            head = MonoDetectionModel.build_head(model_cfg)
 
         if not hasattr(head, 'task_heads'):
             data_instances_3d = head.predict_by_feat(

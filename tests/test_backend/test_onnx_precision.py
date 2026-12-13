@@ -418,3 +418,250 @@ def test_get_few_channel_convs(tmp_path):
     # the only Conv reads the 3-channel input
     assert onnx_precision.get_few_channel_convs(model) == ['Conv_0']
     assert onnx_precision.get_few_channel_convs(model, max_channels=2) == []
+
+
+def _custom_op_model(tmp_path, op_type, attrs, inputs, initializers, in_shape):
+    nodes = [
+        helper.make_node(
+            op_type, ['input'] + inputs, ['output'],
+            domain='mmdeploy',
+            name='custom',
+            **attrs)
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, in_shape)],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, None)],
+        initializer=initializers)
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    return model
+
+
+@pytest.mark.parametrize('align_corners', [0, 1])
+def test_standard_op_twin_bicubic(tmp_path, align_corners):
+    torch = pytest.importorskip('torch')
+    model = _custom_op_model(
+        tmp_path, 'TRTBicubicInterpolate',
+        dict(scale_factor=[2.0, 3.0], align_corners=align_corners), [], [],
+        [1, 2, 6, 5])
+    path = str(tmp_path / 'twin.onnx')
+    onnx.save(onnx_precision.standard_op_twin(model), path)
+    x = np.random.default_rng(5).random((1, 2, 6, 5), dtype=np.float32)
+    ref = torch.nn.functional.interpolate(
+        torch.from_numpy(x),
+        scale_factor=(2.0, 3.0),
+        mode='bicubic',
+        align_corners=bool(align_corners)).numpy()
+    np.testing.assert_allclose(_run(path, x), ref, rtol=1e-4, atol=1e-5)
+
+
+def test_standard_op_twin_instance_norm(tmp_path):
+    torch = pytest.importorskip('torch')
+    rng = np.random.default_rng(6)
+    w = rng.random(4, dtype=np.float32)
+    b = rng.random(4, dtype=np.float32)
+    model = _custom_op_model(
+        tmp_path, 'TRTInstanceNormalization', dict(epsilon=1e-5), ['w', 'b'],
+        [numpy_helper.from_array(w, 'w'),
+         numpy_helper.from_array(b, 'b')], [2, 4, 10])
+    path = str(tmp_path / 'twin.onnx')
+    onnx.save(onnx_precision.standard_op_twin(model), path)
+    x = rng.random((2, 4, 10), dtype=np.float32)
+    ref = torch.nn.functional.instance_norm(
+        torch.from_numpy(x),
+        weight=torch.from_numpy(w),
+        bias=torch.from_numpy(b),
+        eps=1e-5).numpy()
+    np.testing.assert_allclose(_run(path, x), ref, rtol=1e-4, atol=1e-5)
+
+
+def test_quantize_static_with_trt_only_op(tmp_path):
+    """Static INT8 calibrates in ONNX Runtime, which has no kernel for
+    TensorRT-only ops: the calibration model uses their standard twins, the
+    quantized model keeps them."""
+    rng = np.random.default_rng(7)
+    w = rng.standard_normal((4, 3, 3, 3)).astype(np.float32) * 0.2
+    nodes = [
+        helper.make_node('Conv', ['input', 'w'], ['conv'], pads=[1] * 4),
+        helper.make_node(
+            'TRTBicubicInterpolate', ['conv'], ['up'],
+            domain='mmdeploy',
+            name='bicubic',
+            scale_factor=[2.0, 2.0],
+            align_corners=0),
+        helper.make_node('Conv', ['up', 'w2'], ['output'], pads=[1] * 4),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 3, 8, 8])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 2, 16, 16])
+        ],
+        initializer=[
+            numpy_helper.from_array(w, 'w'),
+            numpy_helper.from_array(
+                rng.standard_normal((2, 4, 3, 3)).astype(np.float32), 'w2')
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    path = str(tmp_path / 'model.onnx')
+    onnx.save(model, path)
+    out_path = str(tmp_path / 'int8.onnx')
+    onnx_precision.quantize_onnx_int8(
+        path,
+        out_path,
+        quant_mode='static',
+        calib_file=_write_calib(tmp_path),
+        symmetric_activation=True,
+        activation_type='int8')
+    out = onnx.load(out_path)
+    ops = [n.op_type for n in out.graph.node]
+    assert ops.count('TRTBicubicInterpolate') == 1
+    assert 'QuantizeLinear' in ops and 'Resize' not in ops
+
+
+def test_convert_onnx_to_fp16_casts_untyped_custom_op_outputs(tmp_path):
+    """GroupNorm for TensorRT: TRTInstanceNormalization (blocked, FP32, output
+    type unknown to shape inference) -> Reshape -> Mul with a weight.
+
+    The Mul must not mix FP32 and FP16 (TensorRT's strongly typed parser
+    rejects it).
+    """
+    rng = np.random.default_rng(8)
+    nodes = [
+        helper.make_node('Reshape', ['input', 'shape3'], ['r1']),
+        helper.make_node(
+            'TRTInstanceNormalization', ['r1', 'gamma', 'beta'], ['norm'],
+            domain='mmdeploy',
+            name='inorm',
+            epsilon=1e-5),
+        helper.make_node('Shape', ['input'], ['in_shape']),
+        helper.make_node('Reshape', ['norm', 'in_shape'], ['r2']),
+        helper.make_node('Mul', ['r2', 'weight'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 4, 3, 3])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 4, 3, 3])
+        ],
+        initializer=[
+            numpy_helper.from_array(np.array([0, 2, -1], np.int64), 'shape3'),
+            numpy_helper.from_array(np.ones(2, np.float32), 'gamma'),
+            numpy_helper.from_array(np.zeros(2, np.float32), 'beta'),
+            numpy_helper.from_array(
+                rng.random((1, 4, 1, 1), dtype=np.float32), 'weight')
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    fp16 = onnx.shape_inference.infer_shapes(
+        onnx_precision.convert_onnx_to_fp16(model))
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(fp16.graph.value_info) + list(fp16.graph.output)
+    }
+    types.update({i.name: i.data_type for i in fp16.graph.initializer})
+    mul = [n for n in fp16.graph.node if n.op_type == 'Mul'][0]
+    assert [types.get(i) for i in mul.input] == [TensorProto.FLOAT16] * 2
+
+
+def test_remove_cast_pair_with_several_readers():
+    """Cast(to=FLOAT16) -> Cast(to=FLOAT) read by two nodes: the pair is
+    removed and both read the tensor before it (onnxconverter-common 1.16
+    raised AttributeError on this, SegNeXt)."""
+    nodes = [
+        helper.make_node('Relu', ['x'], ['a'], name='relu0'),
+        helper.make_node('Cast', ['a'], ['a16'], name='c16', to=10),
+        helper.make_node('Cast', ['a16'], ['a32'], name='c32', to=1),
+        helper.make_node('Relu', ['a32'], ['y1'], name='relu1'),
+        helper.make_node('Relu', ['a32'], ['y2'], name='relu2'),
+    ]
+    graph = helper.make_graph(
+        nodes, 'test',
+        [helper.make_tensor_value_info('x', TensorProto.FLOAT, [2])], [
+            helper.make_tensor_value_info('y1', TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info('y2', TensorProto.FLOAT, [2])
+        ])
+    onnx_precision._remove_unnecessary_cast_node(graph)
+    assert [n.op_type for n in graph.node] == ['Relu'] * 3
+    readers = {n.name: list(n.input) for n in graph.node}
+    assert readers['relu1'] == ['a'] and readers['relu2'] == ['a']
+
+
+def test_quantize_activation_matmul_option(tmp_path):
+    """quantize_activation_matmul=False keeps MatMuls of two activations
+    (attention) in FP32 and still quantizes the linear layers."""
+    rng = np.random.default_rng(9)
+    nodes = [
+        helper.make_node('MatMul', ['input', 'w'], ['lin'], name='linear'),
+        helper.make_node('Transpose', ['lin'], ['lin_t'], perm=[0, 2, 1]),
+        helper.make_node('MatMul', ['lin', 'lin_t'], ['output'], name='attn'),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [1, 3, 8])],
+        [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 3, 3])
+        ],
+        initializer=[
+            numpy_helper.from_array(
+                rng.standard_normal((8, 8)).astype(np.float32), 'w')
+        ])
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid('', 13)])
+    model.ir_version = 8
+    assert onnx_precision.get_activation_matmuls(model) == ['attn']
+    path = str(tmp_path / 'model.onnx')
+    onnx.save(model, path)
+    h5py = pytest.importorskip('h5py')
+    calib = str(tmp_path / 'calib.h5')
+    with h5py.File(calib, 'w') as f:
+        group = f.create_group('calib_data/end2end/input')
+        for i in range(4):
+            group.create_dataset(
+                str(i), data=rng.random((1, 3, 8), dtype=np.float32))
+
+    def quantized_tensors(**kwargs):
+        out = str(tmp_path / 'int8.onnx')
+        onnx_precision.quantize_onnx_int8(
+            path,
+            out,
+            quant_mode='static',
+            calib_file=calib,
+            op_types_to_quantize=['Conv', 'ConvTranspose', 'MatMul', 'Gemm'],
+            **kwargs)
+        return {
+            n.input[0]
+            for n in onnx.load(out).graph.node if n.op_type == 'QuantizeLinear'
+        }
+
+    # the attention's own input (the transposed keys) is quantized by
+    # default, not with the option; the linear layer is quantized in both
+    assert 'lin_t' in quantized_tensors()
+    kept = quantized_tensors(quantize_activation_matmul=False)
+    assert 'lin_t' not in kept and 'input' in kept

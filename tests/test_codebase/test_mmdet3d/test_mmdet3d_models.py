@@ -243,3 +243,22 @@ def test_smoke(backend_type: Backend):
             opset=deploy_cfg.onnx_config.opset_version):
         cls_score, bbox_pred = model.forward(data)
         assert len(cls_score) == 1 and len(bbox_pred) == 1
+
+
+def test_mono3d_head_with_more_outputs_is_refused():
+    """FCOS3D/PGD heads have five multi-level outputs, which the backend model
+    cannot decode: a clear error instead of a TypeError later."""
+    import types
+
+    from mmdeploy.codebase.mmdet3d.models.single_stage_mono3d import \
+        singlestagemono3ddetector__forward
+
+    class Head(torch.nn.Module):
+
+        def forward(self, x):
+            return tuple([x] * 5)
+
+    detector = types.SimpleNamespace(
+        extract_feat=lambda inputs: [inputs['imgs']], bbox_head=Head())
+    with pytest.raises(NotImplementedError, match='FCOS3D'):
+        singlestagemono3ddetector__forward(detector, torch.rand(1, 3, 8, 8))

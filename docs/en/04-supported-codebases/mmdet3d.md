@@ -62,3 +62,21 @@ The caller needs to refer to the corresponding [python implementation](../../../
 |                   [smoke](https://github.com/open-mmlab/mmdetection3d/blob/main/configs/smoke/smoke_dla34_dlaneck_gn-all_4xb8-6x_kitti-mono3d.py)                    | monocular detection |  KITTI   |     ✔️      |    x     |     ✔️     |
 
 - Make sure trt >= 8.6 for some bug fixed, such as ScatterND, dynamic shape crash and so on.
+
+## Notes and limits (modernize-2026 stack)
+
+- PointPillars, CenterPoint (pillar) and SMOKE convert to ONNX Runtime and
+  TensorRT, FP32 and FP16. The backend models decode the network outputs with
+  the model's head, built once per model.
+- `mmdeploy.apis.inference_model` works (checked with PointPillars, KITTI).
+- The SDK does not support MMDetection3D: `tools/deploy.py --dump-info`
+  writes no SDK files for these tasks.
+- SMOKE on ONNX Runtime: MMDeploy's ONNX Runtime custom ops (here the
+  modulated deformable convolution of DLA-34) have CPU kernels only, so with
+  the CUDA execution provider they run on the CPU with copies (about 3 s per
+  image on an RTX 3090 and i9-10850K). Use TensorRT for SMOKE on the GPU.
+- Not supported:
+  - FCOS3D and PGD (monocular heads with five multi-level outputs): the
+    export stops with an error.
+  - Models with sparse convolution (SECOND, CenterPoint voxel, PV-RCNN):
+    MMDeploy has no export for sparse convolution.

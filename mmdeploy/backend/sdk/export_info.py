@@ -349,6 +349,14 @@ def export2SDK(deploy_cfg: Union[str, mmengine.Config],
         device (str): The device passed in.
     """
     deploy_cfg, model_cfg = load_config(deploy_cfg, model_cfg)
+    task = get_task_type(deploy_cfg)
+    if task not in task_map:
+        from mmdeploy.utils import get_root_logger
+        get_root_logger().warning(
+            f'The SDK does not support the {task.value} task; the SDK files '
+            '(deploy.json, pipeline.json, detail.json) are not written. Use '
+            'the backend model with the Python API instead.')
+        return
     deploy_info = get_deploy(deploy_cfg, model_cfg, work_dir, device)
     pipeline_info = get_pipeline(deploy_cfg, model_cfg, work_dir, device)
     detail_info = get_detail(deploy_cfg, model_cfg, pth=pth)
