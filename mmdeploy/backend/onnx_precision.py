@@ -100,6 +100,59 @@ def get_variance_nodes(model: onnx.ModelProto) -> List[str]:
     return names
 
 
+def get_masked_attention_nodes(model: onnx.ModelProto) -> List[str]:
+    """Names of the nodes of masked attention scores: ``[Mul(scale) ->]
+    MatMul(q, k) -> Add(Where(mask, -inf, 0)) -> Softmax -> MatMul(v)``.
+
+    TensorRT FP16 runs this chain with too little precision when the mask hides
+    most keys: Mask2Former's masked cross-attention (each query sees only its
+    predicted mask) lost 2.5 mIoU on ADE20K (43.85 against 46.29 in FP32); with
+    these nodes in FP32, 46.25. ONNX Runtime FP16 was not affected. The chain
+    is a small part of the compute.
+    """
+    producers = {o: n for n in model.graph.node for o in n.output}
+    consumers: Dict[str, list] = {}
+    for node in model.graph.node:
+        for name in node.input:
+            consumers.setdefault(name, []).append(node)
+
+    def neg_inf_where(name):
+        node = producers.get(name)
+        if node is None or node.op_type != 'Where':
+            return False
+        for idx in (1, 2):
+            value = _constant_value(model, node.input[idx])
+            if value is not None and value.size == 1 and np.isneginf(
+                    value.reshape(-1)[0]):
+                return True
+        return False
+
+    names = []
+    for node in model.graph.node:
+        if node.op_type != 'Softmax':
+            continue
+        add = producers.get(node.input[0])
+        if add is None or add.op_type != 'Add':
+            continue
+        masks = [i for i in add.input if neg_inf_where(i)]
+        scores = [
+            producers.get(i) for i in add.input
+            if i not in masks and producers.get(i) is not None
+        ]
+        if not masks or not scores or scores[0].op_type != 'MatMul':
+            continue
+        chain = [scores[0], add, node, producers[masks[0]]]
+        scale = producers.get(scores[0].input[0])
+        if scale is not None and scale.op_type == 'Mul':
+            chain.append(scale)
+        chain += [
+            n for n in consumers.get(node.output[0], [])
+            if n.op_type == 'MatMul'
+        ]
+        names += [n.name for n in chain]
+    return names
+
+
 def get_activation_matmuls(model: onnx.ModelProto) -> List[str]:
     """Names of the MatMul nodes none of whose inputs is a constant: products
     of two activations (attention), not linear layers."""
@@ -149,6 +202,7 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
                          node_block_list: Optional[Sequence[str]] = None,
                          block_custom_ops: bool = True,
                          keep_variance_fp32: bool = True,
+                         keep_masked_attention_fp32: bool = True,
                          min_positive_val: float = 1e-7,
                          max_finite_val: float = 1e4,
                          disable_shape_infer: bool = False,
@@ -169,6 +223,9 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         keep_variance_fp32 (bool): Keep the variance of decomposed
             normalization layers (see :func:`get_variance_nodes`) in FP32,
             where it cannot overflow. Defaults to True.
+        keep_masked_attention_fp32 (bool): Keep the scores of masked
+            attention (see :func:`get_masked_attention_nodes`) in FP32.
+            Defaults to True.
         min_positive_val (float): Smaller positive weights are clipped to it.
         max_finite_val (float): Larger weights are clipped to it.
         disable_shape_infer (bool): Skip ONNX shape inference.
@@ -188,6 +245,8 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         node_block_list += get_custom_op_nodes(model)
     if keep_variance_fp32:
         node_block_list += get_variance_nodes(model)
+    if keep_masked_attention_fp32:
+        node_block_list += get_masked_attention_nodes(model)
     if op_block_list is None:
         op_block_list = float16.DEFAULT_OP_BLOCK_LIST
     origin_cleanup = float16.remove_unnecessary_cast_node
@@ -208,7 +267,9 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
                                   set(node_block_list))
     if keep_io_types:
         model = _fix_output_types(model, output_types)
-    return _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+    model = _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+    return _fix_fp16_feeds_of_blocked(model, set(op_block_list),
+                                      set(node_block_list))
 
 
 def _remove_unnecessary_cast_node(graph: onnx.GraphProto):
@@ -376,6 +437,53 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
                     model.graph.value_info.append(
                         onnx.helper.make_tensor_value_info(
                             casts[name], FLOAT16, None))
+                node.input[idx] = casts[name]
+        nodes.append(node)
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    return model
+
+
+def _fix_fp16_feeds_of_blocked(model: onnx.ModelProto, op_block_list: set,
+                               node_block_list: set) -> onnx.ModelProto:
+    """Cast the FP16 inputs of blocked nodes to FP32.
+
+    onnxconverter-common puts a ``Cast(to=FLOAT)`` before a blocked node only
+    for inputs that shape inference typed FP32 in the original model. After a
+    custom op (whose output type it does not know) nothing downstream is typed,
+    so a later custom op reads the FP16 output of a converted node while its
+    weights stay FP32. TensorRT finds no format for it (SMOKE:
+    TRTInstanceNormalization in DLA-34, then MMCVModulatedDeformConv2d in the
+    neck). Types are taken from shape inference of the converted model.
+    """
+    try:
+        inferred = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        inferred = model
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(inferred.graph.value_info) + list(inferred.graph.input) +
+        list(inferred.graph.output)
+    }
+    types.update({i.name: i.data_type for i in model.graph.initializer})
+    FLOAT, FLOAT16 = onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16
+    nodes, casts = [], {}
+    for node in model.graph.node:
+        if (node.op_type in op_block_list or node.name in node_block_list) \
+                and node.op_type != 'Cast':
+            for idx, name in enumerate(node.input):
+                if not name or types.get(name) != FLOAT16:
+                    continue
+                if name not in casts:
+                    casts[name] = f'{name}_to_fp32'
+                    nodes.append(
+                        onnx.helper.make_node(
+                            'Cast', [name], [casts[name]],
+                            name=f'{name}_to_fp32_cast',
+                            to=FLOAT))
+                    model.graph.value_info.append(
+                        onnx.helper.make_tensor_value_info(
+                            casts[name], FLOAT, None))
                 node.input[idx] = casts[name]
         nodes.append(node)
     del model.graph.node[:]

@@ -156,3 +156,5 @@ def test_body_mesh_estimation(body_models, tmp_path, with_smpl):
     out_file = str(tmp_path / 'vis.jpg')
     task.visualize(image=IMG, result=out, output_file=out_file)
     assert osp.exists(out_file)
+    # tools/test.py's runner needs a visualizer; the configs have none
+    assert task.get_visualizer('test', str(tmp_path)) is not None

@@ -70,6 +70,9 @@ class End2EndModel(BaseBackendModel):
                 **kwargs) -> Dict:
         """Run the backend (and SMPL) on a batch of crops."""
         outputs = self.wrapper({self.input_name: img.to(self.device)})
+        # some backends return their outputs on the host; SMPL runs on
+        # self.device
+        outputs = {k: v.to(self.device) for k, v in outputs.items()}
         pose = outputs['smpl_pose'].float()
         betas = outputs['smpl_beta'].float()
         camera = outputs['camera'].float()

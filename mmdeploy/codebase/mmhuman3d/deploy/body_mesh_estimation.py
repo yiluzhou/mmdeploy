@@ -171,6 +171,14 @@ class BodyMeshEstimation(BaseTask):
             data = data_preprocessor(data, False)
         return data, data['img']
 
+    def get_visualizer(self, name: str, save_dir: str):
+        """A plain visualizer: MMHuman3D's configs define none, and the test
+        runner needs one."""
+        from mmengine.visualization import Visualizer
+        if Visualizer.check_instance_created(name):
+            return Visualizer.get_instance(name)
+        return Visualizer.get_instance(name, save_dir=save_dir)
+
     def visualize(self,
                   image: Union[str, np.ndarray],
                   result: dict,

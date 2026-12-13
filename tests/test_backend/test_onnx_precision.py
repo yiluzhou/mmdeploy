@@ -588,6 +588,108 @@ def test_convert_onnx_to_fp16_casts_untyped_custom_op_outputs(tmp_path):
     assert [types.get(i) for i in mul.input] == [TensorProto.FLOAT16] * 2
 
 
+def test_convert_onnx_to_fp16_custom_op_after_untyped_custom_op(tmp_path):
+    """SMOKE for TensorRT: TRTInstanceNormalization (output type unknown) ->
+    Relu -> MMCVModulatedDeformConv2d with FP32 weights.
+
+    The Relu is converted, so the second custom op must get a Cast to FP32: all
+    its inputs FP32 (TensorRT finds no format for mixed types).
+    """
+    nodes = [
+        helper.make_node(
+            'TRTInstanceNormalization', ['input', 'gamma', 'beta'], ['norm'],
+            domain='mmdeploy',
+            name='inorm',
+            epsilon=1e-5),
+        helper.make_node('Relu', ['norm'], ['relu']),
+        helper.make_node(
+            'MMCVModulatedDeformConv2d', ['relu', 'weight'], ['dcn'],
+            domain='mmdeploy',
+            name='dcn'),
+        helper.make_node('Relu', ['dcn'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 2, 3, 3])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 2, 3, 3])
+        ],
+        initializer=[
+            numpy_helper.from_array(np.ones(2, np.float32), 'gamma'),
+            numpy_helper.from_array(np.zeros(2, np.float32), 'beta'),
+            numpy_helper.from_array(
+                np.ones((2, 2, 1, 1), np.float32), 'weight')
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    fp16 = onnx.shape_inference.infer_shapes(
+        onnx_precision.convert_onnx_to_fp16(model))
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(fp16.graph.value_info) + list(fp16.graph.input)
+    }
+    types.update({i.name: i.data_type for i in fp16.graph.initializer})
+    dcn = [n for n in fp16.graph.node if n.name == 'dcn'][0]
+    relu = [n for n in fp16.graph.node if n.op_type == 'Relu'][0]
+    assert types[relu.output[0]] == TensorProto.FLOAT16
+    assert [types.get(i) for i in dcn.input] == [TensorProto.FLOAT] * 2
+
+
+def test_convert_onnx_to_fp16_keeps_masked_attention_fp32():
+    """Mask2Former's masked attention: Mul(scale) -> MatMul(q, k) ->
+    Add(Where(mask, -inf, 0)) -> Softmax -> MatMul(v) stays FP32; an attention
+    without the -inf mask is converted."""
+    q = helper.make_tensor_value_info('q', TensorProto.FLOAT, [1, 4, 8])
+    k = helper.make_tensor_value_info('k', TensorProto.FLOAT, [1, 8, 6])
+    v = helper.make_tensor_value_info('v', TensorProto.FLOAT, [1, 6, 8])
+    mask = helper.make_tensor_value_info('mask', TensorProto.BOOL, [1, 4, 6])
+    nodes = [
+        helper.make_node('Mul', ['q', 'scale'], ['qs'], name='scale'),
+        helper.make_node('MatMul', ['qs', 'k'], ['s'], name='qk'),
+        helper.make_node(
+            'Where', ['mask', 'ninf', 'zero'], ['m'], name='where'),
+        helper.make_node('Add', ['s', 'm'], ['sm'], name='add'),
+        helper.make_node('Softmax', ['sm'], ['p'], axis=-1, name='softmax'),
+        helper.make_node('MatMul', ['p', 'v'], ['out'], name='pv'),
+        helper.make_node('MatMul', ['q', 'k'], ['s2'], name='qk2'),
+        helper.make_node('Softmax', ['s2'], ['out2'], axis=-1, name='sm2'),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [q, k, v, mask], [
+            helper.make_tensor_value_info('out', TensorProto.FLOAT, [1, 4, 8]),
+            helper.make_tensor_value_info('out2', TensorProto.FLOAT, [1, 4, 6])
+        ],
+        initializer=[
+            numpy_helper.from_array(np.array(0.35, np.float32), 'scale'),
+            numpy_helper.from_array(np.array(-np.inf, np.float32), 'ninf'),
+            numpy_helper.from_array(np.array(0, np.float32), 'zero')
+        ])
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid('', 13)])
+    model.ir_version = 8
+    assert sorted(onnx_precision.get_masked_attention_nodes(model)) == \
+        sorted(['scale', 'qk', 'add', 'softmax', 'where', 'pv'])
+    fp16 = onnx.shape_inference.infer_shapes(
+        onnx_precision.convert_onnx_to_fp16(model))
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(fp16.graph.value_info) + list(fp16.graph.output)
+    }
+    nodes = {n.name: n for n in fp16.graph.node}
+    assert types[nodes['softmax'].input[0]] == TensorProto.FLOAT
+    assert types[nodes['pv'].input[0]] == TensorProto.FLOAT
+    assert types[nodes['qk2'].output[0]] == TensorProto.FLOAT16
+
+
 def test_remove_cast_pair_with_several_readers():
     """Cast(to=FLOAT16) -> Cast(to=FLOAT) read by two nodes: the pair is
     removed and both read the tensor before it (onnxconverter-common 1.16

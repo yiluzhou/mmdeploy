@@ -59,8 +59,10 @@ are unchanged:
 
 - `fp16_mode=True` converts the model to FP16 as the
   [ONNX Runtime FP16](onnxruntime.md#fp16) path does (inputs, outputs, custom
-  operators and the variance of normalization layers stay FP32). Its options
-  go into `common_config=dict(fp16_config=dict(...))`.
+  operators, the variance of normalization layers and the scores of masked
+  attention stay FP32). Its options go into
+  `common_config=dict(fp16_config=dict(...))`, e.g. `node_block_list` (names
+  of nodes to keep in FP32) or `keep_masked_attention_fp32=False`.
 
 - `int8_mode=True` quantizes the model to Quantize/DequantizeLinear pairs with
   `onnxruntime.quantization` (symmetric INT8 activations and weights,

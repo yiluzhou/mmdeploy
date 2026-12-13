@@ -228,8 +228,45 @@ Besides python API, mmdeploy SDK also provides other FFI (Foreign Function Inter
 
 - Only `whole` inference mode is supported for all mmseg models.
 
-- <i id="static_shape">PSPNet, Fast-SCNN</i> only support static shape, because [nn.AdaptiveAvgPool2d](https://github.com/open-mmlab/mmsegmentation/blob/0c87f7a0c9099844eff8e90fa3db5b0d0ca02fee/mmseg/models/decode_heads/psp_head.py#L38) is not supported by most inference backends.
+- <i id="static_shape">Adaptive average pooling</i> (PSPNet, UPerNet's PPM, Fast-SCNN) is
+  exported exactly for static and dynamic shapes: as `avg_pool2d` when the size
+  is divisible by the output size, otherwise as matrices that average the
+  adaptive bins, computed from the input size (no custom op).
 
 - For models that only supports static shape, you should use the deployment config file of static shape such as `configs/mmseg/segmentation_tensorrt_static-1024x2048.py`.
 
 - For users prefer deployed models generate probability feature map, put `codebase_config = dict(with_argmax=False)` in deploy configs.
+  The Python backend model then resizes the scores bilinearly to the image size
+  and takes the classes after, as PyTorch does; with the default
+  (`with_argmax=True`) the class indices are resized with nearest neighbour.
+
+## Checked with the modernize-2026 stack
+
+ADE20K validation mIoU (2000 images; ONNX Runtime INT8 on the first 200
+images, compared with PyTorch on the same 200), MMDeploy's `tools/test.py`,
+RTX 3090. Static models resize the images to 512 x 512, dynamic ones to the
+short side 512.
+
+| Model           | Shapes  | PyTorch     | Backend                           | Backend mIoU          |
+| --------------- | ------- | ----------- | --------------------------------- | --------------------- |
+| PSPNet-R50      | static  | 40.74       | ONNX Runtime FP32 / TensorRT FP16 | 40.69 / 40.68         |
+| PSPNet-R50      | dynamic | 41.13       | ONNX Runtime FP32                 | 41.12                 |
+| SegFormer-B0    | dynamic | 37.41       | ONNX Runtime FP32 (opset 11)      | 37.41                 |
+| SegNeXt-T       | static  | 40.56       | ONNX Runtime FP16 / TensorRT FP16 | 40.39 / 40.61         |
+| SegNeXt-T       | dynamic | 41.56       | ONNX Runtime FP32                 | 41.44                 |
+| OCRNet-HR18s    | static  | 33.35       | TensorRT INT8                     | 33.01                 |
+| OCRNet-HR18s    | dynamic | 28.57 (200) | ONNX Runtime INT8                 | 28.52 (200)           |
+| Mask2Former-R50 | static  | 46.40       | TensorRT FP32 / FP16 / INT8       | 46.29 / 46.24 / 45.10 |
+
+- `nn.MultiheadAttention` (SegFormer's MiT, Mask2Former) exports at opset 11
+  and with dynamic shapes. Models that use `einsum` (Mask2Former) need opset 13.
+- The padding the data preprocessor adds (`size_divisor`, SegNeXt) is removed
+  from the output before it is resized to the image size.
+- INT8: the segmentation INT8 configs keep MatMuls of two activations (OCRNet's
+  object context, attention, SegNeXt's matrix decomposition) in FP32
+  (`quantize_activation_matmul=False`); quantizing them made OCRNet's mIoU
+  fall to 5-8. SegNeXt also needs its stem in FP32: add
+  `nodes_to_exclude=['/backbone/patch_embed1/proj/proj.0/Conv', '/backbone/patch_embed1/proj/proj.3/Conv']` to `quant_config` (50 images:
+  28.4 against 27.0 for FP32; with the stem quantized, 0.7).
+- FP16 keeps the scores of masked attention in FP32 (`keep_masked_attention_fp32`):
+  in FP16 Mask2Former's masked cross-attention gave 43.85 with TensorRT.
