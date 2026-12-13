@@ -418,3 +418,118 @@ def test_get_few_channel_convs(tmp_path):
     # the only Conv reads the 3-channel input
     assert onnx_precision.get_few_channel_convs(model) == ['Conv_0']
     assert onnx_precision.get_few_channel_convs(model, max_channels=2) == []
+
+
+def _custom_op_model(tmp_path, op_type, attrs, inputs, initializers, in_shape):
+    nodes = [
+        helper.make_node(
+            op_type, ['input'] + inputs, ['output'],
+            domain='mmdeploy',
+            name='custom',
+            **attrs)
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, in_shape)],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, None)],
+        initializer=initializers)
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    return model
+
+
+@pytest.mark.parametrize('align_corners', [0, 1])
+def test_standard_op_twin_bicubic(tmp_path, align_corners):
+    torch = pytest.importorskip('torch')
+    model = _custom_op_model(
+        tmp_path, 'TRTBicubicInterpolate',
+        dict(scale_factor=[2.0, 3.0], align_corners=align_corners), [], [],
+        [1, 2, 6, 5])
+    path = str(tmp_path / 'twin.onnx')
+    onnx.save(onnx_precision.standard_op_twin(model), path)
+    x = np.random.default_rng(5).random((1, 2, 6, 5), dtype=np.float32)
+    ref = torch.nn.functional.interpolate(
+        torch.from_numpy(x),
+        scale_factor=(2.0, 3.0),
+        mode='bicubic',
+        align_corners=bool(align_corners)).numpy()
+    np.testing.assert_allclose(_run(path, x), ref, rtol=1e-4, atol=1e-5)
+
+
+def test_standard_op_twin_instance_norm(tmp_path):
+    torch = pytest.importorskip('torch')
+    rng = np.random.default_rng(6)
+    w = rng.random(4, dtype=np.float32)
+    b = rng.random(4, dtype=np.float32)
+    model = _custom_op_model(
+        tmp_path, 'TRTInstanceNormalization', dict(epsilon=1e-5), ['w', 'b'],
+        [numpy_helper.from_array(w, 'w'),
+         numpy_helper.from_array(b, 'b')], [2, 4, 10])
+    path = str(tmp_path / 'twin.onnx')
+    onnx.save(onnx_precision.standard_op_twin(model), path)
+    x = rng.random((2, 4, 10), dtype=np.float32)
+    ref = torch.nn.functional.instance_norm(
+        torch.from_numpy(x),
+        weight=torch.from_numpy(w),
+        bias=torch.from_numpy(b),
+        eps=1e-5).numpy()
+    np.testing.assert_allclose(_run(path, x), ref, rtol=1e-4, atol=1e-5)
+
+
+def test_quantize_static_with_trt_only_op(tmp_path):
+    """Static INT8 calibrates in ONNX Runtime, which has no kernel for
+    TensorRT-only ops: the calibration model uses their standard twins, the
+    quantized model keeps them."""
+    rng = np.random.default_rng(7)
+    w = rng.standard_normal((4, 3, 3, 3)).astype(np.float32) * 0.2
+    nodes = [
+        helper.make_node('Conv', ['input', 'w'], ['conv'], pads=[1] * 4),
+        helper.make_node(
+            'TRTBicubicInterpolate', ['conv'], ['up'],
+            domain='mmdeploy',
+            name='bicubic',
+            scale_factor=[2.0, 2.0],
+            align_corners=0),
+        helper.make_node('Conv', ['up', 'w2'], ['output'], pads=[1] * 4),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 3, 8, 8])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 2, 16, 16])
+        ],
+        initializer=[
+            numpy_helper.from_array(w, 'w'),
+            numpy_helper.from_array(
+                rng.standard_normal((2, 4, 3, 3)).astype(np.float32), 'w2')
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    path = str(tmp_path / 'model.onnx')
+    onnx.save(model, path)
+    out_path = str(tmp_path / 'int8.onnx')
+    onnx_precision.quantize_onnx_int8(
+        path,
+        out_path,
+        quant_mode='static',
+        calib_file=_write_calib(tmp_path),
+        symmetric_activation=True,
+        activation_type='int8')
+    out = onnx.load(out_path)
+    ops = [n.op_type for n in out.graph.node]
+    assert ops.count('TRTBicubicInterpolate') == 1
+    assert 'QuantizeLinear' in ops and 'Resize' not in ops

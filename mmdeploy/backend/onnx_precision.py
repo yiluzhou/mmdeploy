@@ -634,6 +634,81 @@ def quantize_onnx_int8(model_path: str,
     return output_path
 
 
+def _bicubic_twin(node: onnx.NodeProto,
+                  model: onnx.ModelProto) -> List[onnx.NodeProto]:
+    """``mmdeploy::TRTBicubicInterpolate`` as ONNX ``Resize`` (cubic, as
+    PyTorch's bicubic interpolation)."""
+    attrs = {
+        a.name: onnx.helper.get_attribute_value(a)
+        for a in node.attribute
+    }
+    scale = list(attrs.get('scale_factor', [1.0, 1.0]))
+    align_corners = bool(attrs.get('align_corners', 0))
+    scales_name = node.name + '_twin_scales'
+    model.graph.initializer.append(
+        onnx.numpy_helper.from_array(
+            np.array([1.0, 1.0] + scale, dtype=np.float32), scales_name))
+    return [
+        onnx.helper.make_node(
+            'Resize', [node.input[0], '', scales_name],
+            list(node.output),
+            name=node.name,
+            mode='cubic',
+            cubic_coeff_a=-0.75,
+            coordinate_transformation_mode='align_corners'
+            if align_corners else 'pytorch_half_pixel')
+    ]
+
+
+def _instance_norm_twin(node: onnx.NodeProto,
+                        model: onnx.ModelProto) -> List[onnx.NodeProto]:
+    """``mmdeploy::TRTInstanceNormalization`` as ONNX ``InstanceNormalization``
+    (same inputs and epsilon)."""
+    attrs = {
+        a.name: onnx.helper.get_attribute_value(a)
+        for a in node.attribute
+    }
+    return [
+        onnx.helper.make_node(
+            'InstanceNormalization',
+            list(node.input),
+            list(node.output),
+            name=node.name,
+            epsilon=float(attrs.get('epsilon', 1e-5)))
+    ]
+
+
+# TensorRT-only custom ops with a standard ONNX equivalent: used to calibrate
+# INT8 in ONNX Runtime, which has no kernels for them
+_TRT_OP_TWINS = {
+    'TRTBicubicInterpolate': _bicubic_twin,
+    'TRTInstanceNormalization': _instance_norm_twin,
+}
+
+
+def standard_op_twin(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Replace TensorRT-only custom ops by standard ONNX ops computing the
+    same, keeping every tensor name.
+
+    INT8 calibration runs the model in ONNX Runtime to collect activation
+    ranges; the quantized model keeps the original ops (custom ops are not
+    quantized), only the calibration model uses the twins.
+    """
+    nodes = []
+    changed = False
+    for node in model.graph.node:
+        twin = _TRT_OP_TWINS.get(node.op_type)
+        if twin is not None and node.domain not in ('', 'ai.onnx'):
+            nodes += twin(node, model)
+            changed = True
+        else:
+            nodes.append(node)
+    if changed:
+        del model.graph.node[:]
+        model.graph.node.extend(nodes)
+    return model
+
+
 def get_custom_ops_library() -> Optional[str]:
     """Path of MMDeploy's ONNX Runtime custom ops, if built."""
     from mmdeploy.backend.onnxruntime.init_plugins import get_ops_path
@@ -643,25 +718,32 @@ def get_custom_ops_library() -> Optional[str]:
 
 @contextlib.contextmanager
 def _calibration_with_custom_ops(has_custom_ops: bool = True):
-    """Register MMDeploy's ORT custom ops in the calibration sessions.
+    """Calibration sessions for models with custom ops.
 
     onnxruntime.quantization builds its calibration session with fresh
-    SessionOptions; models with custom ops (NMS, RoIAlign, ...) would not load
-    without the library. Models without custom ops calibrate as they are.
+    SessionOptions. TensorRT-only ops are replaced by their standard ONNX twins
+    (``standard_op_twin``) in the calibration model; other custom ops (NMS,
+    RoIAlign, ...) need MMDeploy's ORT custom ops, registered when the library
+    is built. Models without custom ops calibrate as they are.
     """
     from onnxruntime.quantization import calibrate
-    lib = get_custom_ops_library() if has_custom_ops else None
-    origin = calibrate.CalibraterBase.create_inference_session
-    if lib is None:
+    if not has_custom_ops:
         yield
         return
+    lib = get_custom_ops_library()
+    origin = calibrate.CalibraterBase.create_inference_session
 
     def create_inference_session(self):
         import onnxruntime
+        model = onnx.load(self.augmented_model_path)
+        if any(n.op_type in _TRT_OP_TWINS for n in model.graph.node):
+            standard_op_twin(model)
+            onnx.save(model, self.augmented_model_path)
         sess_options = onnxruntime.SessionOptions()
         sess_options.graph_optimization_level = \
             onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
-        sess_options.register_custom_ops_library(lib)
+        if lib is not None:
+            sess_options.register_custom_ops_library(lib)
         self.infer_session = onnxruntime.InferenceSession(
             self.augmented_model_path,
             sess_options=sess_options,
