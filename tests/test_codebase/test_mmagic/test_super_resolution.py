@@ -146,3 +146,16 @@ def test_build_dataset_and_dataloader():
         dataset=data)
     dataloader = task_processor.build_dataloader(dataloader_cfg)
     assert isinstance(dataloader, DataLoader), 'Failed to build dataloader'
+
+
+def test_create_input_array_is_bgr(tmp_path):
+    """An array (BGR, as from mmcv.imread) gets the channel order of the
+    pipeline's LoadImageFromFile (RGB here), as a file path does."""
+    import mmcv
+    img = (np.random.rand(16, 16, 3) * 255).astype(np.uint8)
+    path = str(tmp_path / 'img.png')
+    mmcv.imwrite(img, path)
+    by_path, _ = task_processor.create_input(path)
+    by_array, _ = task_processor.create_input(mmcv.imread(path))
+    assert torch.equal(by_path['inputs'][0], by_array['inputs'][0])
+

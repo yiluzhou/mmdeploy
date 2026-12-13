@@ -64,6 +64,19 @@ def process_model_config(model_cfg: mmengine.Config,
     return config
 
 
+def _input_channel_order(model_cfg: mmengine.Config) -> str:
+    """Channel order of the input image the test pipeline loads ('bgr' or
+    'rgb'): MMagic's LoadImageFromFile of the input (key 'img') takes
+    ``channel_order``, default 'bgr'."""
+    pipeline = model_cfg.get('test_pipeline',
+                             model_cfg.get('val_pipeline', []))
+    for transform in pipeline:
+        if 'LoadImageFromFile' in str(transform.get('type', '')) and \
+                transform.get('key', 'img') == 'img':
+            return transform.get('channel_order', 'bgr')
+    return 'bgr'
+
+
 def _get_dataset_metainfo(model_cfg: Config):
     """Get metainfo of dataset.
 
@@ -163,7 +176,8 @@ class SuperResolution(BaseTask):
         """Create input for editing processor.
 
         Args:
-            imgs (str | np.ndarray): Input image(s).
+            imgs (str | np.ndarray): Input image(s); arrays in BGR order, as
+                from ``mmcv.imread``.
             input_shape (Sequence[int] | None): A list of two integer in
              (width, height) format specifying input shape. Defaults to `None`.
             data_preprocessor (BaseDataPreprocessor): The data preprocessor
@@ -183,11 +197,16 @@ class SuperResolution(BaseTask):
             raise AssertionError('imgs must be strings or numpy arrays')
 
         cfg = process_model_config(self.model_cfg, imgs, input_shape)
+        # arrays skip LoadImageFromFile; give them its channel order (arrays
+        # are BGR, as from mmcv.imread / cv2.imread and for the SDK)
+        to_rgb = _input_channel_order(self.model_cfg) == 'rgb'
 
         test_pipeline = Compose(cfg.test_pipeline)
         data_arr = []
         for img in imgs:
             if isinstance(img, np.ndarray):
+                if to_rgb and img.ndim == 3 and img.shape[2] == 3:
+                    img = np.ascontiguousarray(img[..., ::-1])
                 data = dict(img=img)
             else:
                 data = dict(img_path=img)
