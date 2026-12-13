@@ -169,7 +169,7 @@ import cv2
 
 img = cv2.imread('./demo/resources/face.png')
 
-# create a classifier
+# create a restorer
 restorer = Restorer(model_path='./mmdeploy_models/mmagic/ort', device_name='cpu', device_id=0)
 # perform inference
 result = restorer(img)
@@ -194,3 +194,39 @@ Besides python API, mmdeploy SDK also provides other FFI (Foreign Function Inter
 | [Real-ESRGAN](https://github.com/open-mmlab/mmagic/tree/main/configs/real_esrgan) | super-resolution |      Y       |    Y     |  Y   |   Y   |    Y     |
 | [EDSR](https://github.com/open-mmlab/mmagic/tree/main/configs/edsr)               | super-resolution |      Y       |    Y     |  Y   |   N   |    Y     |
 | [RDN](https://github.com/open-mmlab/mmagic/tree/main/configs/rdn)                 | super-resolution |      Y       |    Y     |  Y   |   Y   |    Y     |
+
+## Checked with the modernize-2026 stack
+
+PSNR (dB) of MMDeploy's `tools/test.py`, x4 super-resolution, on Set5 / DIV2K
+validation (100 images), RTX 3090. INT8 is calibrated on 32 crops of
+128 x 128 of DIV2K validation images.
+
+| Model       | PyTorch       | ONNX Runtime FP32 | ONNX Runtime FP16 (CUDA) | TensorRT FP16 | TensorRT INT8 |
+| ----------- | ------------- | ----------------- | ------------------------ | ------------- | ------------- |
+| SRCNN       | 28.42 / 27.75 |                   | 28.42 / 27.75            |               | 28.18 / 27.47 |
+| EDSR        | 30.23 / 28.98 | 30.23 / 28.98     | 30.22 / 28.98            | 30.22 / 28.98 | 29.92 / 28.60 |
+| RDN         | 30.50 / 29.20 |                   | 30.50 / 29.20            |               | 30.03 / 28.69 |
+| ESRGAN      | 28.27 / 26.68 |                   | 28.27 / 26.69            |               | 27.42 / 25.86 |
+| Real-ESRNet | 28.08 / 27.55 |                   | 28.08 / 27.55            |               | 27.50 / 26.92 |
+| SwinIR      | 32.73 / 30.94 | 32.73 / 30.94     |                          | not supported |               |
+
+- The SDK's `Restorer` takes BGR images (as read by OpenCV) and returns RGB.
+  `tools/test.py` with `super-resolution_sdk_dynamic.py` gives the SDK the
+  images in BGR (EDSR on Set5: 30.22 dB with TensorRT FP16). Arrays given to
+  `create_input` of the Python API are BGR too (as from `mmcv.imread`).
+- In the SDK the codebase is called `mmedit`: build it with
+  `-DMMDEPLOY_CODEBASES=mmedit` (or `all`).
+- **SwinIR in FP16** (TensorRT FP16 or ONNX Runtime FP16 on the GPU) gives
+  NaN: the features of its last residual group exceed FP16's range (65504).
+  Use FP32. SwinIR exports with dynamic height and width (input padded to a
+  multiple of the window size) and matches PyTorch with ONNX Runtime and
+  TensorRT FP32.
+- **INT8 calibration memory**: calibration runs the model on every sample in
+  ONNX Runtime; whole super-resolution images make the activations of one
+  sample several GB (an ESRGAN feature map at the 4x output size of a DIV2K
+  image is about 700 MB). Calibrate on crops (for example 128 x 128 with
+  `--calib-dataset-cfg` and a `Crop` in its pipeline) and few samples (32).
+  The histogram methods (`entropy`, `percentile`) keep the activations of all
+  samples; use `minmax`.
+- SRCNN's bicubic upsampling is a TensorRT plugin (`TRTBicubicInterpolate`);
+  for TensorRT INT8 it is calibrated as ONNX `Resize` in ONNX Runtime.
