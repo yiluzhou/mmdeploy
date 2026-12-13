@@ -586,3 +586,26 @@ def test_convert_onnx_to_fp16_casts_untyped_custom_op_outputs(tmp_path):
     types.update({i.name: i.data_type for i in fp16.graph.initializer})
     mul = [n for n in fp16.graph.node if n.op_type == 'Mul'][0]
     assert [types.get(i) for i in mul.input] == [TensorProto.FLOAT16] * 2
+
+
+def test_remove_cast_pair_with_several_readers():
+    """Cast(to=FLOAT16) -> Cast(to=FLOAT) read by two nodes: the pair is
+    removed and both read the tensor before it (onnxconverter-common 1.16
+    raised AttributeError on this, SegNeXt)."""
+    nodes = [
+        helper.make_node('Relu', ['x'], ['a'], name='relu0'),
+        helper.make_node('Cast', ['a'], ['a16'], name='c16', to=10),
+        helper.make_node('Cast', ['a16'], ['a32'], name='c32', to=1),
+        helper.make_node('Relu', ['a32'], ['y1'], name='relu1'),
+        helper.make_node('Relu', ['a32'], ['y2'], name='relu2'),
+    ]
+    graph = helper.make_graph(
+        nodes, 'test',
+        [helper.make_tensor_value_info('x', TensorProto.FLOAT, [2])], [
+            helper.make_tensor_value_info('y1', TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info('y2', TensorProto.FLOAT, [2])
+        ])
+    onnx_precision._remove_unnecessary_cast_node(graph)
+    assert [n.op_type for n in graph.node] == ['Relu'] * 3
+    readers = {n.name: list(n.input) for n in graph.node}
+    assert readers['relu1'] == ['a'] and readers['relu2'] == ['a']

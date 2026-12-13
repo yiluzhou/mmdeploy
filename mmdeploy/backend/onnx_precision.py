@@ -176,20 +176,83 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
         node_block_list += get_variance_nodes(model)
     if op_block_list is None:
         op_block_list = float16.DEFAULT_OP_BLOCK_LIST
-    model = float16.convert_float_to_float16(
-        model,
-        min_positive_val=min_positive_val,
-        max_finite_val=max_finite_val,
-        keep_io_types=keep_io_types,
-        disable_shape_infer=disable_shape_infer,
-        op_block_list=list(op_block_list),
-        node_block_list=node_block_list or None)
+    origin_cleanup = float16.remove_unnecessary_cast_node
+    float16.remove_unnecessary_cast_node = _remove_unnecessary_cast_node
+    try:
+        model = float16.convert_float_to_float16(
+            model,
+            min_positive_val=min_positive_val,
+            max_finite_val=max_finite_val,
+            keep_io_types=keep_io_types,
+            disable_shape_infer=disable_shape_infer,
+            op_block_list=list(op_block_list),
+            node_block_list=node_block_list or None)
+    finally:
+        float16.remove_unnecessary_cast_node = origin_cleanup
     model = _fix_cast_to_float(model, set(op_block_list), set(node_block_list))
     model = _fix_output_consumers(model, set(op_block_list),
                                   set(node_block_list))
     if keep_io_types:
         model = _fix_output_types(model, output_types)
     return _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+
+
+def _remove_unnecessary_cast_node(graph: onnx.GraphProto):
+    """onnxconverter-common's ``remove_unnecessary_cast_node`` (1.16), also for
+    a ``Cast(to=FLOAT)`` read by several nodes.
+
+    It removes ``Cast(to=FLOAT16) -> Cast(to=FLOAT)`` pairs and connects the
+    nodes after the pair to the node before it. With several nodes after the
+    pair it raised ``AttributeError: 'list' object has no attribute 'input'``
+    (SegNeXt). The pairs found are the same; all readers are reconnected.
+    """
+    FLOAT, FLOAT16 = onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16
+    casts = [n for n in graph.node if n.op_type == 'Cast']
+    by_name = {n.name: n for n in casts}
+    cast_of_input = {i: n for n in casts for i in n.input}
+    cast_of_output = {o: n for n in casts for o in n.output}
+    downstream, upstream = {}, {}
+    for node in graph.node:
+        for name in node.input:
+            if name in cast_of_output:
+                downstream.setdefault(cast_of_output[name].name,
+                                      []).append(node)
+        for name in node.output:
+            if name in cast_of_input:
+                upstream[cast_of_input[name].name] = node
+    removable = [
+        n for n in casts
+        if not (n.name in upstream and upstream[n.name].op_type == 'Constant')
+    ]
+
+    def to(node):
+        return node.attribute[0].i
+
+    pairs = []
+    for name, nodes in downstream.items():
+        first = by_name[name]
+        # as onnxconverter-common: only a Cast read by exactly one node
+        if len(nodes) != 1:
+            continue
+        second = nodes[0]
+        if second.op_type == 'Cast' and to(first) == FLOAT16 and \
+                to(second) == FLOAT and first in removable and \
+                second in removable:
+            pairs.append((first, second))
+    for first, second in pairs:
+        up = upstream.get(first.name)
+        readers = downstream.get(second.name, [])
+        if up is not None and not readers:
+            raise ValueError('The downstream node of the second cast node '
+                             'should be graph output')
+        source = first.input[0]
+        for reader in readers:
+            for i, name in enumerate(reader.input):
+                if name in second.output:
+                    reader.input[i] = source
+    for first, second in pairs:
+        graph.node.remove(first)
+        graph.node.remove(second)
 
 
 def _remove_initializer_inputs(model: onnx.ModelProto) -> onnx.ModelProto:
