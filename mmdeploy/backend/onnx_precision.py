@@ -100,6 +100,20 @@ def get_variance_nodes(model: onnx.ModelProto) -> List[str]:
     return names
 
 
+def get_activation_matmuls(model: onnx.ModelProto) -> List[str]:
+    """Names of the MatMul nodes none of whose inputs is a constant: products
+    of two activations (attention), not linear layers."""
+    constants = {i.name for i in model.graph.initializer}
+    constants |= {
+        o
+        for n in model.graph.node if n.op_type == 'Constant' for o in n.output
+    }
+    return [
+        n.name for n in model.graph.node
+        if n.op_type == 'MatMul' and not any(i in constants for i in n.input)
+    ]
+
+
 def get_few_channel_convs(model: onnx.ModelProto,
                           max_channels: int = 4) -> List[str]:
     """Names of the non-grouped Conv nodes with at most ``max_channels`` input
@@ -585,6 +599,7 @@ def quantize_onnx_int8(model_path: str,
                        symmetric_weight: bool = True,
                        op_types_to_quantize: Optional[Iterable[str]] = None,
                        nodes_to_exclude: Optional[Iterable[str]] = None,
+                       quantize_activation_matmul: bool = True,
                        pre_process: bool = True,
                        extra_options: Optional[Dict] = None,
                        **kwargs) -> str:
@@ -614,6 +629,11 @@ def quantize_onnx_int8(model_path: str,
             ``None``: all supported ops (static) or MatMul/Gemm (dynamic).
         nodes_to_exclude (Iterable[str] | None): Node names to keep in FP32.
             Custom ops are never quantized.
+        quantize_activation_matmul (bool): Also quantize MatMuls of two
+            activations (attention scores and values, OCRNet's object
+            context, SegNeXt's matrix decomposition). False keeps them in FP32
+            and quantizes only MatMuls with a constant (weight) input, the
+            linear layers. Defaults to True.
         pre_process (bool): Run ``quant_pre_process`` (shape inference and
             graph optimization) first.
         extra_options (dict | None): More options for onnxruntime.
@@ -640,6 +660,8 @@ def quantize_onnx_int8(model_path: str,
         if pre_process:
             src_path = _pre_process(src_path, tmp_dir, len(custom_nodes) > 0)
         exclude = list(nodes_to_exclude or []) + custom_nodes
+        if not quantize_activation_matmul:
+            exclude += get_activation_matmuls(onnx.load(src_path))
         options = dict(extra_options or {})
 
         if quant_mode == 'dynamic':

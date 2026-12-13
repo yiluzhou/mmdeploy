@@ -609,3 +609,59 @@ def test_remove_cast_pair_with_several_readers():
     assert [n.op_type for n in graph.node] == ['Relu'] * 3
     readers = {n.name: list(n.input) for n in graph.node}
     assert readers['relu1'] == ['a'] and readers['relu2'] == ['a']
+
+
+def test_quantize_activation_matmul_option(tmp_path):
+    """quantize_activation_matmul=False keeps MatMuls of two activations
+    (attention) in FP32 and still quantizes the linear layers."""
+    rng = np.random.default_rng(9)
+    nodes = [
+        helper.make_node('MatMul', ['input', 'w'], ['lin'], name='linear'),
+        helper.make_node('Transpose', ['lin'], ['lin_t'], perm=[0, 2, 1]),
+        helper.make_node('MatMul', ['lin', 'lin_t'], ['output'], name='attn'),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [1, 3, 8])],
+        [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 3, 3])
+        ],
+        initializer=[
+            numpy_helper.from_array(
+                rng.standard_normal((8, 8)).astype(np.float32), 'w')
+        ])
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid('', 13)])
+    model.ir_version = 8
+    assert onnx_precision.get_activation_matmuls(model) == ['attn']
+    path = str(tmp_path / 'model.onnx')
+    onnx.save(model, path)
+    h5py = pytest.importorskip('h5py')
+    calib = str(tmp_path / 'calib.h5')
+    with h5py.File(calib, 'w') as f:
+        group = f.create_group('calib_data/end2end/input')
+        for i in range(4):
+            group.create_dataset(
+                str(i), data=rng.random((1, 3, 8), dtype=np.float32))
+
+    def quantized_tensors(**kwargs):
+        out = str(tmp_path / 'int8.onnx')
+        onnx_precision.quantize_onnx_int8(
+            path,
+            out,
+            quant_mode='static',
+            calib_file=calib,
+            op_types_to_quantize=['Conv', 'ConvTranspose', 'MatMul', 'Gemm'],
+            **kwargs)
+        return {
+            n.input[0]
+            for n in onnx.load(out).graph.node if n.op_type == 'QuantizeLinear'
+        }
+
+    # the attention's own input (the transposed keys) is quantized by
+    # default, not with the option; the linear layer is quantized in both
+    assert 'lin_t' in quantized_tensors()
+    kept = quantized_tensors(quantize_activation_matmul=False)
+    assert 'lin_t' not in kept and 'input' in kept
