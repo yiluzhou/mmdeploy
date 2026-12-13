@@ -616,6 +616,61 @@ def test_adaptive_avg_pool2d(output_size):
     assert torch.allclose(pytorch_output, rewrite_output[0])
 
 
+@pytest.mark.parametrize('size,output_size', [((64, 64), 3), ((45, 61), 6),
+                                              ((7, 13), (2, 5))])
+def test_adaptive_avg_pool2d_not_divisible(size, output_size):
+    """Static sizes not divisible by the output size (PSPNet's 3x3 and 6x6 bins
+    of a 64x64 feature map) give PyTorch's adaptive pooling."""
+    input = torch.rand(1, 3, *size)
+    model = WrapFunction(F.adaptive_avg_pool2d, output_size=output_size)
+    pytorch_output = model(input)
+    deploy_cfg_ort = Config(
+        dict(
+            onnx_config=dict(input_shape=None),
+            backend_config=dict(type='onnxruntime'),
+            codebase_config=dict(type='mmdet', task='ObjectDetection')))
+    rewrite_output, _ = get_rewrite_outputs(
+        model,
+        model_inputs={'input': input},
+        deploy_cfg=deploy_cfg_ort,
+        run_with_backend=True)
+    torch.testing.assert_close(
+        rewrite_output[0], pytorch_output, rtol=1e-5, atol=1e-6)
+
+
+@backend_checker(Backend.ONNXRUNTIME)
+def test_adaptive_avg_pool2d_dynamic(tmp_path):
+    """Exported with dynamic height and width, adaptive pooling is right for
+    other sizes than the traced one."""
+    import onnxruntime
+
+    from mmdeploy.apis.onnx import export
+    model = WrapFunction(F.adaptive_avg_pool2d, output_size=(3, 6))
+    dynamic_axes = {'x': {2: 'h', 3: 'w'}}
+    deploy_cfg = Config(
+        dict(
+            onnx_config=dict(
+                type='onnx', input_shape=None, dynamic_axes=dynamic_axes),
+            backend_config=dict(type='onnxruntime'),
+            codebase_config=dict(type='mmseg', task='Segmentation')))
+    prefix = str(tmp_path / 'pool')
+    export(
+        model, (torch.rand(1, 2, 24, 24), ),
+        prefix,
+        backend='onnxruntime',
+        context_info=dict(deploy_cfg=deploy_cfg),
+        input_names=['x'],
+        output_names=['y'],
+        opset_version=11,
+        dynamic_axes=dynamic_axes)
+    sess = onnxruntime.InferenceSession(
+        prefix + '.onnx', providers=['CPUExecutionProvider'])
+    for size in [(24, 24), (31, 50), (64, 45)]:
+        x = torch.rand(1, 2, *size)
+        out = sess.run(None, {'x': x.numpy()})[0]
+        np.testing.assert_allclose(out, model(x).numpy(), rtol=1e-5, atol=1e-6)
+
+
 @backend_checker(Backend.ONNXRUNTIME)
 @pytest.mark.parametrize('mask_type,is_causal,scale', [(None, False, None),
                                                        (None, False, 0.5),
