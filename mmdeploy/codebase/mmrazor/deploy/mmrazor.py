@@ -142,9 +142,35 @@ class ModelCompress(BaseTask):
                             **kwargs) -> torch.nn.Module:
         """Build PyTorch model for mmrazor and execute post process for
         mmdeploy."""
-        model = super().build_pytorch_model(model_checkpoint, cfg_options,
-                                            **kwargs)
+        model_cfg = copy.deepcopy(self.model_cfg)
+        architecture = self._architecture_cfg(model_cfg['model'])
+        if isinstance(architecture, dict):
+            # as the wrapped task gives an uncompressed model the config's
+            # data preprocessor (mean, std, to_rgb)
+            preprocess_cfg = copy.deepcopy(model_cfg.get('preprocess_cfg', {}))
+            preprocess_cfg.update(
+                copy.deepcopy(model_cfg.get('data_preprocessor', {})))
+            architecture.setdefault('data_preprocessor', preprocess_cfg)
+        original_cfg, self.model_cfg = self.model_cfg, model_cfg
+        try:
+            model = super().build_pytorch_model(model_checkpoint, cfg_options,
+                                                **kwargs)
+        finally:
+            self.model_cfg = original_cfg
         if hasattr(model, 'post_process_for_mmdeploy'):
             model.post_process_for_mmdeploy()
+            # it replaces modules (divisible channels); the new ones are in
+            # training mode, which made BatchNorm use the batch statistics
+            model.to(self.device)
+            model.eval()
 
         return model
+
+    @staticmethod
+    def _architecture_cfg(model: Dict) -> Dict:
+        """The config of the architecture inside a compressed model config."""
+        if 'architecture' in model:
+            return model['architecture']
+        if 'algorithm' in model and 'architecture' in model['algorithm']:
+            return model['algorithm']['architecture']
+        raise NotImplementedError()
