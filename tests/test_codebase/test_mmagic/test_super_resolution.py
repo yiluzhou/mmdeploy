@@ -159,3 +159,22 @@ def test_create_input_array_is_bgr(tmp_path):
     by_array, _ = task_processor.create_input(mmcv.imread(path))
     assert torch.equal(by_path['inputs'][0], by_array['inputs'][0])
 
+
+def test_build_backend_model_data_preprocessor():
+    from mmdeploy.backend.onnxruntime import ORTWrapper
+    ort_apis.__dict__.update({'ORTWrapper': ORTWrapper})
+    wrapper = SwitchBackendWrapper(ORTWrapper)
+    wrapper.set(outputs={'output': torch.rand(1, 3, 50, 50)})
+    called = []
+
+    def updater(cfg):
+        called.append(True)
+        return cfg
+
+    model = task_processor.build_backend_model([''], updater)
+    wrapper.recover()
+    assert called
+    assert not model.training
+    # on the task's device, with its buffers
+    assert all(b.device == torch.device('cpu')
+               for b in model.data_preprocessor.buffers())

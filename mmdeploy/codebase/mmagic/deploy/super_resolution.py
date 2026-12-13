@@ -144,13 +144,17 @@ class SuperResolution(BaseTask):
                  device: str):
         super(SuperResolution, self).__init__(model_cfg, deploy_cfg, device)
 
-    def build_backend_model(self,
-                            model_files: Sequence[str] = None,
-                            **kwargs) -> torch.nn.Module:
+    def build_backend_model(
+            self,
+            model_files: Sequence[str] = None,
+            data_preprocessor_updater: Optional[Callable] = None,
+            **kwargs) -> torch.nn.Module:
         """Initialize backend model.
 
         Args:
             model_files (Sequence[str]): Input model files. Default is None.
+            data_preprocessor_updater (Callable | None): A function to update
+                the data_preprocessor. Defaults to None.
 
         Returns:
             nn.Module: An initialized backend model.
@@ -158,6 +162,8 @@ class SuperResolution(BaseTask):
         from .super_resolution_model import build_super_resolution_model
         data_preprocessor = deepcopy(
             self.model_cfg.model.get('data_preprocessor', {}))
+        if data_preprocessor_updater is not None:
+            data_preprocessor = data_preprocessor_updater(data_preprocessor)
         data_preprocessor.setdefault('type', 'mmagic.EditDataPreprocessor')
         model = build_super_resolution_model(
             model_files,
@@ -166,6 +172,9 @@ class SuperResolution(BaseTask):
             device=self.device,
             data_preprocessor=data_preprocessor,
             **kwargs)
+        # the data preprocessor too, as in the other codebases: its output is
+        # the backend's input
+        model = model.to(self.device).eval()
         return model
 
     def create_input(self,
