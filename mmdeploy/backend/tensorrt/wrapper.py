@@ -285,13 +285,28 @@ class TRTWrapper(BaseWrapper):
         logger = get_root_logger()
         shapes = {name: tuple(t.shape) for name, t in inputs.items()}
         try:
+            # Each graph gets its own execution context: TensorRT keeps state
+            # for the input shapes in the context (and its device memory), so
+            # a graph captured on the shared context could read the state of
+            # another shape after that shape ran (dynamic OCRNet, TensorRT
+            # FP32: 96.9 % of pixels as PyTorch instead of 99.6 %). Its
+            # device memory is sized for this shape only.
+            context = self.engine.create_execution_context(
+                trt.ExecutionContextAllocationStrategy.USER_MANAGED)
+            if hasattr(context, 'temporary_allocator'):
+                context.temporary_allocator = self.allocator
             static_inputs = {name: t.clone() for name, t in inputs.items()}
+            device = static_inputs[next(iter(static_inputs))].device
             for name, tensor in static_inputs.items():
-                self.context.set_input_shape(name, tuple(tensor.shape))
-                self.context.set_tensor_address(name, tensor.data_ptr())
+                context.set_input_shape(name, tuple(tensor.shape))
+                context.set_tensor_address(name, tensor.data_ptr())
+            memory_size = context.update_device_memory_size_for_shapes()
+            memory = torch.empty(
+                max(int(memory_size), 1), dtype=torch.uint8, device=device)
+            context.set_device_memory(memory.data_ptr(), int(memory_size))
             static_outputs = {}
             for name in self._output_names:
-                shape = tuple(self.context.get_tensor_shape(name))
+                shape = tuple(context.get_tensor_shape(name))
                 if any(dim < 0 for dim in shape) or \
                         self.engine.get_tensor_location(name) != \
                         trt.TensorLocation.DEVICE:
@@ -303,19 +318,19 @@ class TRTWrapper(BaseWrapper):
                     size=shape,
                     dtype=torch_dtype_from_trt(
                         self.engine.get_tensor_dtype(name)),
-                    device=static_inputs[next(iter(static_inputs))].device)
+                    device=device)
                 static_outputs[name] = output
-                self.context.set_tensor_address(name, output.data_ptr())
+                context.set_tensor_address(name, output.data_ptr())
             # enqueueV3 must run once after a shape change before capture
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                if not self.context.execute_async_v3(stream.cuda_stream):
+                if not context.execute_async_v3(stream.cuda_stream):
                     raise RuntimeError('enqueueV3 failed')
             torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                if not self.context.execute_async_v3(
+                if not context.execute_async_v3(
                         torch.cuda.current_stream().cuda_stream):
                     raise RuntimeError('enqueueV3 failed during capture')
         except Exception as e:  # noqa: E722 any capture failure falls back
@@ -324,7 +339,8 @@ class TRTWrapper(BaseWrapper):
             return None
         logger.info(f'Captured the TensorRT engine as a CUDA graph for '
                     f'{shapes}.')
-        return _CudaGraph(graph, static_inputs, static_outputs)
+        return _CudaGraph(graph, static_inputs, static_outputs, context,
+                          memory)
 
     @TimeCounter.count_time(Backend.TENSORRT.value)
     def __trt_execute(
@@ -362,9 +378,15 @@ class TRTWrapper(BaseWrapper):
 class _CudaGraph:
     """A captured engine launch with the buffers it reads and writes."""
 
-    def __init__(self, graph: torch.cuda.CUDAGraph,
-                 inputs: Dict[str, torch.Tensor], outputs: Dict[str,
-                                                                torch.Tensor]):
+    def __init__(self,
+                 graph: torch.cuda.CUDAGraph,
+                 inputs: Dict[str, torch.Tensor],
+                 outputs: Dict[str, torch.Tensor],
+                 context=None,
+                 memory: Optional[torch.Tensor] = None):
         self.graph = graph
         self.inputs = inputs
         self.outputs = outputs
+        # kept alive as long as the graph: the graph's kernels use them
+        self.context = context
+        self.memory = memory

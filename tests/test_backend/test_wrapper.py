@@ -269,6 +269,11 @@ def test_tensorrt_cuda_graph(tmp_path):
     # batch 1 and 2 are captured, batch 4 (a third shape) runs without
     captured = [k[0][1][0] for k, v in graph._graphs.items() if v is not None]
     assert sorted(captured) == [1, 2] and len(graph._graphs) == 3
+    # each graph has its own execution context: the shared one changes its
+    # shape state when another shape runs
+    contexts = [v.context for v in graph._graphs.values() if v is not None]
+    assert len({id(c) for c in contexts}) == 2
+    assert all(c is not graph.context for c in contexts)
     # the returned outputs are copies: the next replay does not change them
     x1 = torch.rand(1, 3, 8, 8, device='cuda')
     out1 = graph({'input': x1})['output']
