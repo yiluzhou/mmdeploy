@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from copy import deepcopy
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 
 import mmengine
 import numpy as np
@@ -44,13 +44,17 @@ class VoxelDetection(BaseTask):
                  device: str):
         super().__init__(model_cfg, deploy_cfg, device)
 
-    def build_backend_model(self,
-                            model_files: Sequence[str] = None,
-                            **kwargs) -> torch.nn.Module:
+    def build_backend_model(
+            self,
+            model_files: Sequence[str] = None,
+            data_preprocessor_updater: Optional[Callable] = None,
+            **kwargs) -> torch.nn.Module:
         """Initialize backend model.
 
         Args:
             model_files (Sequence[str]): Input model files.
+            data_preprocessor_updater (Callable | None): A function to update
+                the data_preprocessor. Defaults to None.
 
         Returns:
             nn.Module: An initialized backend model.
@@ -59,6 +63,8 @@ class VoxelDetection(BaseTask):
 
         data_preprocessor = deepcopy(
             self.model_cfg.model.get('data_preprocessor', {}))
+        if data_preprocessor_updater is not None:
+            data_preprocessor = data_preprocessor_updater(data_preprocessor)
         data_preprocessor.setdefault('type', 'mmdet3D.Det3DDataPreprocessor')
 
         model = build_voxel_detection_model(
