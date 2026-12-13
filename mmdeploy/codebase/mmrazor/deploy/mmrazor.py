@@ -116,10 +116,25 @@ class ModelCompress(BaseTask):
         """Get data poseprocess name using base task."""
         return self.base_task.get_postprocess(*args, **kwargs)
 
-    @staticmethod
-    def get_partition_cfg(partition_type: str, **kwargs) -> Dict:
-        """Get a certain partition config."""
-        raise NotImplementedError()
+    def get_partition_cfg(self, *args, **kwargs) -> Dict:
+        """Get a certain partition config using base task."""
+        return self.base_task.get_partition_cfg(*args, **kwargs)
+
+    def build_data_preprocessor(self):
+        """Build the data preprocessor using base task."""
+        return self.base_task.build_data_preprocessor()
+
+    def get_visualizer(self, name: str, save_dir: str):
+        """Get the visualizer using base task."""
+        return self.base_task.get_visualizer(name, save_dir)
+
+    def visualize(self, *args, **kwargs):
+        """Visualize a result using base task."""
+        return self.base_task.visualize(*args, **kwargs)
+
+    def get_tensor_from_input(self, *args, **kwargs):
+        """Get the input tensor using base task."""
+        return self.base_task.get_tensor_from_input(*args, **kwargs)
 
     def build_pytorch_model(self,
                             model_checkpoint: Optional[str] = None,
