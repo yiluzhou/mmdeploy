@@ -7,6 +7,18 @@ from packaging.version import parse
 from mmdeploy.core import FUNCTION_REWRITER, SYMBOLIC_REWRITER
 
 
+def _graph_bound(bound, size_value, size: int, default):
+    """A slice bound for the graph, normalized like Python's but written with
+    the (possibly traced) size of the dimension: negative bounds count from the
+    end, bounds beyond the size are clipped."""
+    if bound is None:
+        return default
+    value = int(bound)
+    if value >= 0:
+        return bound if value <= size else size_value
+    return size_value + bound if -value <= size else 0
+
+
 @FUNCTION_REWRITER.register_rewriter(func_name='torch.Tensor.__setitem__')
 def tensor__setitem__default(self, key, value):
     """Rewrite `setitem` to ease the index put.
@@ -54,26 +66,20 @@ def tensor__setitem__default(self, key, value):
         if start == stop:
             # an empty slice: nothing to set
             return
-        # keep a bound as given (it may be traced) when it is already the
-        # normalized one, so dynamic shapes stay dynamic in the graph
-        start_b = k.start if k.start is not None and _int(
-            k.start) == start else start
-        stop_b = k.stop if k.stop is not None and _int(
-            k.stop) == stop else stop
-        bounds.append((start, stop, start_b, stop_b, size))
+        # the bounds for the graph: from the (possibly traced) size, so a
+        # model exported with dynamic shapes stays right for other sizes
+        bounds.append(
+            (start, stop, _graph_bound(k.start, self_shape[i], size, 0),
+             _graph_bound(k.stop, self_shape[i], size, self_shape[i]), size))
     norm_key = tuple(slice(b[2], b[3]) for b in bounds)
 
     out = value
 
     # value could be scalar or single value Tensor
-    out_shape = list(self_shape)
-    for i, (_, _, start_b, stop_b, _) in enumerate(bounds):
-        out_shape[i] = stop_b - start_b
-
     if not isinstance(out, torch.Tensor):
-        out = self.new_full(out_shape, out)
+        out = torch.full_like(self[norm_key], out)
     elif out.numel() == 1:
-        out = out.expand(out_shape)
+        out = out.reshape([1] * self.dim()).expand_as(self[norm_key])
 
     for i, (start, stop, start_b, stop_b, size) in enumerate(bounds):
         if start == 0 and stop == size:

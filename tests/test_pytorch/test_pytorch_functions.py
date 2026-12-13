@@ -478,12 +478,13 @@ def test_tensor_setitem_scalar(x):
 @backend_checker(Backend.ONNXRUNTIME)
 @pytest.mark.skipif(
     parse(torch.__version__) < parse('1.9.0'), reason='requires torch>1.8.0')
-def test_tensor_setitem_negative_and_empty_slices():
+def test_tensor_setitem_negative_and_empty_slices(tmp_path):
     """Negative and None slice bounds and empty slices, as in SwinIR's
-    attention mask (slice(-8, -0) is empty)."""
+    attention mask (slice(-8, -0) is empty); exported with dynamic shapes, the
+    model is right for other sizes too."""
     import onnxruntime
 
-    from mmdeploy.utils.test import get_onnx_model
+    from mmdeploy.apis.onnx import export
 
     def set_mask(x):
         mask = torch.zeros_like(x)
@@ -496,17 +497,36 @@ def test_tensor_setitem_negative_and_empty_slices():
                 cnt += 1
         return mask + x
 
-    x = torch.rand(1, 20, 24, 1)
     deploy_cfg = Config(
         dict(
-            onnx_config=dict(input_shape=None),
+            onnx_config=dict(type='onnx', input_shape=None),
             backend_config=dict(type='onnxruntime'),
             codebase_config=dict(type='mmdet', task='ObjectDetection')))
-    ir_file_path = get_onnx_model(WrapFunction(set_mask), {'x': x}, deploy_cfg)
+    prefix = str(tmp_path / 'setitem')
+    export(
+        WrapFunction(set_mask), (torch.rand(1, 20, 24, 1), ),
+        prefix,
+        backend='onnxruntime',
+        context_info=dict(deploy_cfg=deploy_cfg),
+        input_names=['x'],
+        output_names=['y'],
+        opset_version=13,
+        dynamic_axes={
+            'x': {
+                1: 'h',
+                2: 'w'
+            },
+            'y': {
+                1: 'h',
+                2: 'w'
+            }
+        })
     sess = onnxruntime.InferenceSession(
-        ir_file_path, providers=['CPUExecutionProvider'])
-    out = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
-    np.testing.assert_allclose(out, set_mask(x.clone()).numpy(), rtol=1e-6)
+        prefix + '.onnx', providers=['CPUExecutionProvider'])
+    for shape in [(1, 20, 24, 1), (1, 13, 30, 1)]:
+        x = torch.rand(*shape)
+        out = sess.run(None, {'x': x.numpy()})[0]
+        np.testing.assert_allclose(out, set_mask(x.clone()).numpy(), rtol=1e-6)
 
 
 @pytest.mark.parametrize('output_size', [1, 3])
