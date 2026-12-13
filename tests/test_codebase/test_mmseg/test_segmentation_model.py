@@ -112,3 +112,45 @@ def test_build_segmentation_model():
         segmentor = build_segmentation_model([''], model_cfg, deploy_cfg,
                                              'cpu')
         assert isinstance(segmentor, End2EndModel)
+
+
+def _pack(outputs, metainfo, with_argmax=True, align_corners=False):
+    from mmseg.structures import SegDataSample
+
+    from mmdeploy.codebase.mmseg.deploy.segmentation_model import End2EndModel
+    deploy_cfg = generate_mmseg_deploy_config()
+    deploy_cfg.codebase_config.with_argmax = with_argmax
+    model = End2EndModel.__new__(End2EndModel)
+    torch.nn.Module.__init__(model)
+    model.deploy_cfg = deploy_cfg
+    model.align_corners = align_corners
+    model.threshold = 0.3
+    return model.pack_result(outputs, [SegDataSample(metainfo=metainfo)])[0]
+
+
+def test_pack_result_removes_padding():
+    """The data preprocessor's padding (size_divisor) is cut off before the
+    resize, as in BaseSegmentor.postprocess_result."""
+    labels = torch.zeros(1, 1, 8, 12, dtype=torch.int64)
+    labels[..., :6, :10] = 1  # the image; the rest is padding
+    pred = _pack(
+        labels,
+        dict(ori_shape=(6, 10), img_shape=(6, 10), padding_size=[0, 2, 0, 2]))
+    assert pred.pred_sem_seg.data.shape == (1, 6, 10)
+    assert bool((pred.pred_sem_seg.data == 1).all())
+
+
+def test_pack_result_scores_resized_before_argmax():
+    """with_argmax=False: the scores are resized bilinearly and the classes
+    taken after, as PyTorch does."""
+    from mmseg.models.utils import resize
+    scores = torch.rand(1, 4, 8, 8)
+    pred = _pack(
+        scores,
+        dict(ori_shape=(13, 11), img_shape=(8, 8)),
+        with_argmax=False,
+        align_corners=False)
+    ref = resize(
+        scores, size=(13, 11), mode='bilinear',
+        align_corners=False).argmax(dim=1)
+    assert torch.equal(pred.pred_sem_seg.data, ref)
