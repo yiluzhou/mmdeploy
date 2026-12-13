@@ -2,6 +2,7 @@
 from typing import List, Optional, Sequence, Union
 
 import mmengine
+import numpy as np
 import torch
 from mmagic.structures import DataSample
 from mmengine import Config
@@ -146,6 +147,12 @@ class SDKEnd2EndModel(End2EndModel):
     def __init__(self, *args, **kwargs):
         kwargs.update(dict(data_preprocessor=None))
         super(SDKEnd2EndModel, self).__init__(*args, **kwargs)
+        # the SDK's Restorer takes BGR images (as OpenCV) and returns RGB;
+        # the test pipeline may load RGB
+        from .super_resolution import _input_channel_order
+        model_cfg = kwargs.get('model_cfg', args[3] if len(args) > 3 else None)
+        self._rgb_input = model_cfg is not None and _input_channel_order(
+            model_cfg) == 'rgb'
 
     def forward(self,
                 inputs: torch.Tensor,
@@ -173,8 +180,10 @@ class SDKEnd2EndModel(End2EndModel):
         """
         outputs = []
         for input in inputs:
-            output = self.wrapper.invoke(
-                input.permute(1, 2, 0).contiguous().detach().cpu().numpy())
+            img = input.permute(1, 2, 0).detach().cpu().numpy()
+            if self._rgb_input:
+                img = img[..., ::-1]
+            output = self.wrapper.invoke(np.ascontiguousarray(img))
             outputs.append(
                 torch.from_numpy(output).permute(2, 0, 1).contiguous())
         outputs = torch.stack(outputs, 0)
