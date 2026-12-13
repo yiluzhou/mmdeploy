@@ -529,6 +529,75 @@ def test_tensor_setitem_negative_and_empty_slices(tmp_path):
         np.testing.assert_allclose(out, set_mask(x.clone()).numpy(), rtol=1e-6)
 
 
+@pytest.mark.parametrize('masks', ['none', 'float', 'bool', 'padding'])
+def test_multi_head_attention_forward_rewrite(masks):
+    """The rewrite of F.multi_head_attention_forward computes what PyTorch
+    does."""
+    from mmdeploy.core import RewriterContext
+    torch.manual_seed(0)
+    mha = torch.nn.MultiheadAttention(16, 4).eval()
+    q, kv = torch.rand(5, 2, 16), torch.rand(7, 2, 16)
+    kwargs = {}
+    if masks == 'float':
+        kwargs['attn_mask'] = torch.rand(5, 7)
+    elif masks == 'bool':
+        kwargs['attn_mask'] = torch.rand(5, 7) > 0.7
+        kwargs['attn_mask'][:, 0] = False
+    elif masks == 'padding':
+        kwargs['key_padding_mask'] = torch.tensor([[False] * 7,
+                                                   [False] * 5 + [True] * 2])
+    with torch.no_grad():
+        ref, ref_w = mha(q, kv, kv, **kwargs)
+        with RewriterContext(cfg={}, backend='onnxruntime'):
+            out, w = mha(q, kv, kv, **kwargs)
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(w, ref_w, rtol=1e-5, atol=1e-6)
+
+
+@backend_checker(Backend.ONNXRUNTIME)
+@pytest.mark.parametrize('opset', [11, 13])
+def test_multi_head_attention_dynamic_export(tmp_path, opset):
+    """nn.MultiheadAttention exports at opset 11 (no aten::unflatten) and the
+    model runs for other sequence lengths than the traced one."""
+    import onnxruntime
+
+    from mmdeploy.apis.onnx import export
+    mha = torch.nn.MultiheadAttention(16, 4).eval().requires_grad_(False)
+    wrapped = WrapFunction(lambda x: mha(x, x, x)[0])
+    prefix = str(tmp_path / 'mha')
+    deploy_cfg = Config(
+        dict(
+            onnx_config=dict(type='onnx', input_shape=None),
+            backend_config=dict(type='onnxruntime'),
+            codebase_config=dict(type='mmseg', task='Segmentation')))
+    export(
+        wrapped, (torch.rand(6, 1, 16), ),
+        prefix,
+        backend='onnxruntime',
+        context_info=dict(deploy_cfg=deploy_cfg),
+        input_names=['x'],
+        output_names=['y'],
+        opset_version=opset,
+        dynamic_axes={
+            'x': {
+                0: 'L',
+                1: 'B'
+            },
+            'y': {
+                0: 'L',
+                1: 'B'
+            }
+        })
+    sess = onnxruntime.InferenceSession(
+        prefix + '.onnx', providers=['CPUExecutionProvider'])
+    for shape in [(6, 1, 16), (11, 2, 16)]:
+        x = torch.rand(*shape)
+        out = sess.run(None, {'x': x.numpy()})[0]
+        with torch.no_grad():
+            ref = mha(x, x, x)[0].numpy()
+        np.testing.assert_allclose(out, ref, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize('output_size', [1, 3])
 def test_adaptive_avg_pool2d(output_size):
     input = torch.rand(1, 3, 6, 6)
