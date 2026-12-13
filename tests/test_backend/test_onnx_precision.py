@@ -588,6 +588,61 @@ def test_convert_onnx_to_fp16_casts_untyped_custom_op_outputs(tmp_path):
     assert [types.get(i) for i in mul.input] == [TensorProto.FLOAT16] * 2
 
 
+def test_convert_onnx_to_fp16_custom_op_after_untyped_custom_op(tmp_path):
+    """SMOKE for TensorRT: TRTInstanceNormalization (output type unknown) ->
+    Relu -> MMCVModulatedDeformConv2d with FP32 weights.
+
+    The Relu is converted, so the second custom op must get a Cast to FP32: all
+    its inputs FP32 (TensorRT finds no format for mixed types).
+    """
+    nodes = [
+        helper.make_node(
+            'TRTInstanceNormalization', ['input', 'gamma', 'beta'], ['norm'],
+            domain='mmdeploy',
+            name='inorm',
+            epsilon=1e-5),
+        helper.make_node('Relu', ['norm'], ['relu']),
+        helper.make_node(
+            'MMCVModulatedDeformConv2d', ['relu', 'weight'], ['dcn'],
+            domain='mmdeploy',
+            name='dcn'),
+        helper.make_node('Relu', ['dcn'], ['output']),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        'test', [
+            helper.make_tensor_value_info('input', TensorProto.FLOAT,
+                                          [1, 2, 3, 3])
+        ], [
+            helper.make_tensor_value_info('output', TensorProto.FLOAT,
+                                          [1, 2, 3, 3])
+        ],
+        initializer=[
+            numpy_helper.from_array(np.ones(2, np.float32), 'gamma'),
+            numpy_helper.from_array(np.zeros(2, np.float32), 'beta'),
+            numpy_helper.from_array(
+                np.ones((2, 2, 1, 1), np.float32), 'weight')
+        ])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid('', 13),
+            helper.make_opsetid('mmdeploy', 1)
+        ])
+    model.ir_version = 8
+    fp16 = onnx.shape_inference.infer_shapes(
+        onnx_precision.convert_onnx_to_fp16(model))
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(fp16.graph.value_info) + list(fp16.graph.input)
+    }
+    types.update({i.name: i.data_type for i in fp16.graph.initializer})
+    dcn = [n for n in fp16.graph.node if n.name == 'dcn'][0]
+    relu = [n for n in fp16.graph.node if n.op_type == 'Relu'][0]
+    assert types[relu.output[0]] == TensorProto.FLOAT16
+    assert [types.get(i) for i in dcn.input] == [TensorProto.FLOAT] * 2
+
+
 def test_remove_cast_pair_with_several_readers():
     """Cast(to=FLOAT16) -> Cast(to=FLOAT) read by two nodes: the pair is
     removed and both read the tensor before it (onnxconverter-common 1.16

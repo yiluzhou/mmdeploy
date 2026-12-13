@@ -208,7 +208,9 @@ def convert_onnx_to_fp16(model: Union[str, onnx.ModelProto],
                                   set(node_block_list))
     if keep_io_types:
         model = _fix_output_types(model, output_types)
-    return _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+    model = _fix_fp32_feeds(model, set(op_block_list), set(node_block_list))
+    return _fix_fp16_feeds_of_blocked(model, set(op_block_list),
+                                      set(node_block_list))
 
 
 def _remove_unnecessary_cast_node(graph: onnx.GraphProto):
@@ -376,6 +378,53 @@ def _fix_fp32_feeds(model: onnx.ModelProto, op_block_list: set,
                     model.graph.value_info.append(
                         onnx.helper.make_tensor_value_info(
                             casts[name], FLOAT16, None))
+                node.input[idx] = casts[name]
+        nodes.append(node)
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    return model
+
+
+def _fix_fp16_feeds_of_blocked(model: onnx.ModelProto, op_block_list: set,
+                               node_block_list: set) -> onnx.ModelProto:
+    """Cast the FP16 inputs of blocked nodes to FP32.
+
+    onnxconverter-common puts a ``Cast(to=FLOAT)`` before a blocked node only
+    for inputs that shape inference typed FP32 in the original model. After a
+    custom op (whose output type it does not know) nothing downstream is typed,
+    so a later custom op reads the FP16 output of a converted node while its
+    weights stay FP32. TensorRT finds no format for it (SMOKE:
+    TRTInstanceNormalization in DLA-34, then MMCVModulatedDeformConv2d in the
+    neck). Types are taken from shape inference of the converted model.
+    """
+    try:
+        inferred = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        inferred = model
+    types = {
+        v.name: v.type.tensor_type.elem_type
+        for v in list(inferred.graph.value_info) + list(inferred.graph.input) +
+        list(inferred.graph.output)
+    }
+    types.update({i.name: i.data_type for i in model.graph.initializer})
+    FLOAT, FLOAT16 = onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16
+    nodes, casts = [], {}
+    for node in model.graph.node:
+        if (node.op_type in op_block_list or node.name in node_block_list) \
+                and node.op_type != 'Cast':
+            for idx, name in enumerate(node.input):
+                if not name or types.get(name) != FLOAT16:
+                    continue
+                if name not in casts:
+                    casts[name] = f'{name}_to_fp32'
+                    nodes.append(
+                        onnx.helper.make_node(
+                            'Cast', [name], [casts[name]],
+                            name=f'{name}_to_fp32_cast',
+                            to=FLOAT))
+                    model.graph.value_info.append(
+                        onnx.helper.make_tensor_value_info(
+                            casts[name], FLOAT, None))
                 node.input[idx] = casts[name]
         nodes.append(node)
     del model.graph.node[:]

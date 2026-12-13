@@ -67,7 +67,8 @@ The caller needs to refer to the corresponding [python implementation](../../../
 
 - PointPillars, CenterPoint (pillar) and SMOKE convert to ONNX Runtime and
   TensorRT, FP32 and FP16. The backend models decode the network outputs with
-  the model's head, built once per model.
+  the model's head, built once per model. KITTI val, 3D AP11 moderate:
+  SMOKE TensorRT FP16 8.44 (PyTorch 8.53).
 - `mmdeploy.apis.inference_model` works (checked with PointPillars, KITTI).
 - The SDK does not support MMDetection3D: `tools/deploy.py --dump-info`
   writes no SDK files for these tasks.
