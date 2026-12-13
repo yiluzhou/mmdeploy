@@ -475,6 +475,40 @@ def test_tensor_setitem_scalar(x):
         assert node.op_type != 'ScatterND'
 
 
+@backend_checker(Backend.ONNXRUNTIME)
+@pytest.mark.skipif(
+    parse(torch.__version__) < parse('1.9.0'), reason='requires torch>1.8.0')
+def test_tensor_setitem_negative_and_empty_slices():
+    """Negative and None slice bounds and empty slices, as in SwinIR's
+    attention mask (slice(-8, -0) is empty)."""
+    import onnxruntime
+
+    from mmdeploy.utils.test import get_onnx_model
+
+    def set_mask(x):
+        mask = torch.zeros_like(x)
+        slices = (slice(0, -8), slice(-8, -0), slice(-0,
+                                                     None), slice(-4, None))
+        cnt = 1
+        for h in slices:
+            for w in slices:
+                mask[:, h, w, :] = cnt
+                cnt += 1
+        return mask + x
+
+    x = torch.rand(1, 20, 24, 1)
+    deploy_cfg = Config(
+        dict(
+            onnx_config=dict(input_shape=None),
+            backend_config=dict(type='onnxruntime'),
+            codebase_config=dict(type='mmdet', task='ObjectDetection')))
+    ir_file_path = get_onnx_model(WrapFunction(set_mask), {'x': x}, deploy_cfg)
+    sess = onnxruntime.InferenceSession(
+        ir_file_path, providers=['CPUExecutionProvider'])
+    out = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
+    np.testing.assert_allclose(out, set_mask(x.clone()).numpy(), rtol=1e-6)
+
+
 @pytest.mark.parametrize('output_size', [1, 3])
 def test_adaptive_avg_pool2d(output_size):
     input = torch.rand(1, 3, 6, 6)
